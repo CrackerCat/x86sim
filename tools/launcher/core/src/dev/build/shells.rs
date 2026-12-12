@@ -27,7 +27,10 @@ pub fn build(d: &Path, kind: Kind, platform: &str, device: bool, release: bool, 
     prepare(d, kind, device, say)?;
     let native = shell_native_dir(d, kind);
     anyhow::ensure!(xcode::container(&native).is_some(), "{}: no Xcode project after the {kind} step", native.display());
-    xcode::build(&native, platform, device, release, say).map_err(|e| e.context("the Xcode project's build"))
+    // Debug or Release, as before (every shell's generated project has both); not the scheme's own configuration, as for
+    // an Xcode project: what each export's scheme runs was not checked
+    let config = if release { "Release" } else { "Debug" };
+    xcode::build(&native, platform, device, Some(config), say).map_err(|e| e.context("the Xcode project's build"))
 }
 
 /// The CocoaPods wrapper first on PATH, for CLIs that run `pod install`

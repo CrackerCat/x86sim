@@ -84,7 +84,7 @@ pub fn build(p: &Project, platform: &str, device: bool, release: bool, say: Say)
         k if k.is_xcode() => {
             // Cartfile: the dependencies first (carthage bootstrap); project.yml / Project.swift: the project
             gen::prepare(d, k, platform, say)?;
-            return xcode::build(d, platform, device, release, say);
+            return xcode::build(d, platform, device, release.then_some("Release"), say);
         }
         Kind::Dotnet | Kind::Rust if platform != "ios" => {
             bail!("{}: {} apps build for iOS phones only; this phone runs {platform}", d.display(), if p.kind == Kind::Rust { "Rust" } else { ".NET for iOS" })
