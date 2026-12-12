@@ -147,7 +147,7 @@ with the reason in `hung_reason`. A device the kernel's OOM killer hit has `oom`
 out of memory: the kernel's OOM killer killed its darlingserver ..." (also the error of every tool that finds it off);
 running, what was killed (an app's `app_state` last exit says so when it was that app). `sim_add_device` / `sim_delete` create and delete devices, `sim_gpu` lists the host's
 GPUs and sets a device's, `sim_translator` a device's translator settings (per program; [DEBUGGING.md](DEBUGGING.md#translator-settings-per-device)). `app_state` says what an app is doing (running, pid, foreground / background / suspended / not responding,
-memory, CPU, how its last run ended), `app_launch` fails with the reason when the app did not start or died at once
+memory, CPU, how its last run ended: on a pool phone, since its last reset), `app_launch` fails with the reason when the app did not start or died at once
 (dyld's halts, abort reasons), and `app_terminate signal=kill` ends an app as a crash would.
 `sim_record_video action=start|stop|status` records the screen in the background.
 `sim_env` sets a device's test environment in one call (appearance, text size, language, time zone, status bar,
