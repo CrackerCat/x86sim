@@ -445,19 +445,62 @@ struct Mirror {
     _map: Arc<Mapping>,
     ptr: usize,
     len: usize,
+    /// x86Sim: the bytes last copied to the GPU (MTLVK_MIRROR_CHANGED), which `to_host` compares the GPU copy
+    /// against. Empty until the first `to_gpu`.
+    sent: Arc<std::sync::Mutex<Vec<u8>>>,
 }
+
+/// x86Sim: the unit `Mirror::to_host` compares and copies back (a cache line).
+const MIRROR_CHUNK: usize = 64;
 
 impl Mirror {
     fn to_gpu(&self) {
-        if let Some(c) = self.buffer.contents() {
+        let Some(c) = self.buffer.contents() else { return };
+        if !*MIRROR_CHANGED {
             // SAFETY: both ranges are `len` bytes of live mappings.
             unsafe { std::ptr::copy_nonoverlapping(self.ptr as *const u8, c.as_ptr(), self.len) };
+            return;
+        }
+        // The host pages are shared with guest processes that may write them while this runs: they are read once,
+        // into `sent`, and the GPU gets that same copy, so the two agree byte for byte.
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.resize(self.len, 0);
+        // In blocks that stay in the cache, so the second copy reads `sent` from there and not from memory.
+        const BLOCK: usize = 64 << 10;
+        let mut at = 0;
+        while at < self.len {
+            let n = BLOCK.min(self.len - at);
+            // SAFETY: `at..at + n` lies inside the host mapping, `sent` and the GPU buffer, each `len` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping((self.ptr as *const u8).add(at), sent.as_mut_ptr().add(at), n);
+                std::ptr::copy_nonoverlapping(sent.as_ptr().add(at), c.as_ptr().add(at), n);
+            }
+            at += n;
         }
     }
+    /// Copies the GPU's copy back to the host pages. x86Sim: only the chunks the GPU changed since `to_gpu`. A
+    /// whole copy put back every byte as it was at `to_gpu`, over whatever a guest process wrote to the pages while
+    /// the command buffer ran: with an older metalhostd (every mirror copied around every command buffer) a surface
+    /// the CPU was filling (the wallpaper, an icon) lost those writes and showed black or nothing.
     fn to_host(&self) {
-        if let Some(c) = self.buffer.contents() {
-            // SAFETY: as above.
+        let Some(c) = self.buffer.contents() else { return };
+        let sent = if *MIRROR_CHANGED { Some(self.sent.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+        let Some(mut sent) = sent.filter(|s| s.len() == self.len) else {
+            // SAFETY: both ranges are `len` bytes of live mappings.
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), self.ptr as *mut u8, self.len) };
+            return;
+        };
+        // SAFETY: the GPU buffer's `len` bytes; the host pages are written only through raw copies below.
+        let gpu = unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, self.len) };
+        let mut at = 0;
+        while at < self.len {
+            let end = (at + MIRROR_CHUNK).min(self.len);
+            if gpu[at..end] != sent[at..end] {
+                // SAFETY: `at..end` lies inside both `len`-byte ranges.
+                unsafe { std::ptr::copy_nonoverlapping(gpu.as_ptr().add(at), (self.ptr as *mut u8).add(at), end - at) };
+                sent[at..end].copy_from_slice(&gpu[at..end]);
+            }
+            at = end;
         }
     }
 }
@@ -743,6 +786,10 @@ static VRAM_MIN_PIXELS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| s
 /// x86Sim: MTLVK_MIRROR_ALL=1: every mirror is copied to the GPU before each command buffer and back after it, not
 /// only those it reaches (the behaviour before `touched`; for an app that reaches buffers in ways mtlvk cannot see).
 static MIRROR_ALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_MIRROR_ALL").is_ok_and(|v| v != "0"));
+
+/// x86Sim: MTLVK_MIRROR_CHANGED=0: a mirror is copied back to its host pages whole after a command buffer, not only
+/// the chunks the GPU changed (`Mirror::to_host`).
+static MIRROR_CHANGED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_MIRROR_CHANGED").map(|v| v != "0").unwrap_or(true));
 
 /// x86Sim: MTLVK_TIMING=1: per command buffer, the time to encode it (CB_COMMIT received -> committed), from commit
 /// to the completed handler, and the GPU's own time; a summary (avg/p50/p95/max in ms) every 300 command buffers.
@@ -1351,7 +1398,7 @@ impl State {
             }
         }
         let b = own_buffer(&self.device, length)?;
-        let m = Mirror { buffer: b.clone(), _map: map, ptr: ptr as usize, len: length as usize };
+        let m = Mirror { buffer: b.clone(), _map: map, ptr: ptr as usize, len: length as usize, sent: Default::default() };
         m.to_gpu();
         self.objs.insert(id, Obj::Buf(b));
         self.kinds.insert(id, (if shared { Kind::BufMirror } else { Kind::BufCopy }, length));
