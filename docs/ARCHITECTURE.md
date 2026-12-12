@@ -50,6 +50,7 @@ small programs in this repo: some run **inside Darling** as simulator binaries (
  mksimdevice (host network) --plist--> netconfig -> host-configd store -> configd_sim's SimulatorSupport
  hub / x86sim ctl fb2png <== frame ring ==============    SimFramebuffer.framework (host/simfb) in backboardd
  hub / x86sim ctl simtouch == simhid.sock ==> host/indigohid == Indigo ==> Apple's SimulatorHID.framework in backboardd
+                             (without Xcode's parts: == simhid.sock ==> x86Sim's SimulatorHID.framework, host/simhid)
  x86sim ctl simaudio (PipeWire, tap) <== simaudio.sock ==     libsimaudio (host/simaudio) in each process
  launcher core (ax.rs: snapshot, tap, ...) == simax sockets ==> libsimax (host/simax) in every UIKit process
  lldb / x86sim profile == x86sim-dbg-<UDID>-<pid>.sock ==>    libarm64jit's GDB stub and sampler
@@ -335,7 +336,13 @@ publish wakes Linux readers through a futex on the ring's seq word (ring version
   `SIMFB_RING_IDLE_MS` (default 1500) without a new frame the slots other than the latest are given back to the
   system.
 
-## Input: Apple's SimulatorHID and host/indigohid
+## Input: Apple's SimulatorHID and host/indigohid, or x86Sim's own (host/simhid)
+
+Each boot picks the phone's SimulatorHID (core `applesim::hid`, `X86SIM_HID=auto|apple|own|0`, and says which in the
+boot log): Apple's when the user has set up Apple's simulator parts from Xcode.xip, else x86Sim's own
+`host/simhid/SimulatorHID.framework` (built here for each platform), so a phone has input out of the box. Ours adds the
+same kinds of virtual HID services itself and reads `simhid.sock` in backboardd, with no glue job
+([protocols/SIMHID.md](protocols/SIMHID.md#x86sims-own-simulatorhid-the-fallback)). With Apple's:
 
 backboardd loads Apple's own `SimulatorHID.framework` (from the user's Xcode.xip, core `applesim.rs`) from
 `SIMULATOR_HID_SYSTEM_MANAGER`: Apple's virtual touchscreens, buttons, keyboard, Digital Crown / Dial, game controller,
@@ -479,7 +486,10 @@ Account) downloads Xcode.xip for the SDK, the device types and the Duo's model; 
 
 ## Test helpers inside the device
 
-`host/openurl` (job `com.x86sim.openurl`) opens URLs and apps through FrontBoard (`x86sim openurl|app|launch`), reading
+`host/openurl` (job `com.x86sim.openurl`) is the device side of simctl's app commands: the client of Apple's
+CoreSimulatorBridge when the user's Xcode.xip parts are set up (`bridge.m`, [protocols/BRIDGE.md](protocols/BRIDGE.md)),
+else x86Sim's own code (`own.m`; each boot picks, core `applesim::bridge`, `X86SIM_BRIDGE=auto|apple|own|0`), described
+here. It opens URLs and apps through FrontBoard (`x86sim openurl|app|launch`), reading
 requests from `<device>/data/tmp/x86sim-openurl`. It also installs and removes apps (`x86sim install|uninstall`,
 `tools/launcher/core/src/apps.rs`), the way CoreSimulatorBridge does on a Mac: `+[IXAppInstallCoordinator
 installApplication:consumeSource:options:completion:]` -> installcoordinationd -> installd (copies the bundle into
@@ -518,7 +528,7 @@ JIT/AOT caches) are in `$X86SIM_SCRATCH`.
 | Flow | From | Channel | To |
 |---|---|---|---|
 | frames | backboardd (simfb) | ring in the user's runtime directory, linked as `$SIMFB_RING_LINUX` | the hub, fb2png, framecheck |
-| input | the hub, simtouch | `<device>/data/simhid.sock` (text lines) | host/indigohid -> backboardd (Apple's SimulatorHID) |
+| input | the hub, simtouch | `<device>/data/simhid.sock` (text lines) | host/indigohid -> backboardd (Apple's SimulatorHID), or x86Sim's SimulatorHID in backboardd (host/simhid) |
 | Metal | every Metal client | XPC `com.apple.metal.simulator[.<proc>]` | metalhostd |
 | Metal | metalhostd (vkmtl) | Unix socket `mtlvk<key>.sock` (state dir, or a shared one) + memfds | mtlvk (Vulkan) |
 | screen as text | libsimax in each UIKit process | a Unix socket per process ([SIMAX.md](protocols/SIMAX.md)) | launcher core (ax.rs): MCP, CLI |

@@ -1258,7 +1258,7 @@ impl<'c> Runner<'c> {
                 if kind == "ui" {
                     kw["suspended"] = true.into();
                 }
-                let x = self.checked("launch", kw, 50, "launch")?;
+                let x = self.checked("launch", kw, crate::simctl::LAUNCH_WAIT, "launch")?;
                 pid = x["pid"].as_i64();
                 if let Some(i) = &ide {
                     let _ = std::fs::write(&i.pidfile, pid.unwrap_or(0).to_string());

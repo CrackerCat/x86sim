@@ -96,6 +96,7 @@ fn transact(p: &Paths, cfg: &Config, job: Job, only: Vec<String>, workers: usize
     if p.placement().exists() {
         std::fs::copy(p.placement(), &staged)?;
     }
+    let is_install = matches!(job, Job::Install(_));
     // its lines go to the install log (stdout's last line is the result)
     let placed = crate::placement::place_apps(&stage, &p.jc, job, &mut |l| eprintln!("{l}"));
     let same = std::fs::read(&staged).ok() == std::fs::read(p.placement()).ok();
@@ -109,6 +110,18 @@ fn transact(p: &Paths, cfg: &Config, job: Job, only: Vec<String>, workers: usize
         bail!("placing the apps failed ({e}); placement and image unchanged");
     }
     let sp = Paths::staged(&p.jc, &stage);
+    // #318: if the slab guard dropped all requested app chunks under scope=hot, leave placement and image untouched
+    if is_install && !only.is_empty() {
+        let planned = aot::plan(&sp, cfg)?;
+        let kept = planned
+            .chunks
+            .iter()
+            .any(|c| c.src.kind == discover::Kind::App && c.want > 0 && only.iter().any(|o| c.src.name.contains(o.as_str())));
+        if !kept {
+            let _ = std::fs::remove_dir_all(&stage);
+            bail!("app tier does not fit beside the system hot set; placement and image unchanged: the app runs live");
+        }
+    }
     let name = image_for(cfg, &staged)?;
     let opts = BuildOpts { workers, only: Some(only), ..Default::default() };
     let r = aot::build_locked(&sp, cfg, &opts, &mut progress_printer());

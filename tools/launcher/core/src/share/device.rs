@@ -26,13 +26,19 @@ struct LogTail {
     used: Instant,
 }
 
-#[derive(Default)]
 pub struct Devices {
     /// CPU is sampled between polls: one monitor for every request, its last poll kept a moment
     monitor: Mutex<(instance::Monitor, Option<Instant>, Vec<Status>)>,
     logs: Mutex<HashMap<String, LogTail>>,
     /// the simulated location each device was last given here (locationd has no "what is it now"), by device id
     locations: Mutex<HashMap<String, Value>>,
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        // its /proc snapshots serve the hub's other polls too (instance::share_scans)
+        Devices { monitor: Mutex::new((instance::Monitor::sharing(), None, vec![])), logs: Default::default() }
+    }
 }
 
 impl Devices {

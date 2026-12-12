@@ -23,7 +23,7 @@
 //! (share a running helper), A64_MTLVK_WAIT (a paired partner's state dir: wait for its helper), A64_ENV (extra K=V for
 //! launchd_sim), A64_RUNTIME, A64_DROP, A64_PARK, A64_SLIM, A64_KEEP_WIDGETS, A64_CLONE_FROM, A64_GATE_ONLY,
 //! X86SIM_LIMITS(_WAIT), A64_LAUNCH_WAIT, A64_PREFETCH, A64_BOOTWATCH, A64_MTLVK_WATCH, A64_PREFIX_HEAL, A64_HOST_DAEMONS, X86SIM_MDNS,
-//! X86SIM_JETSAM, X86SIM_AUDIO, X86SIM_OS_LOG, X86SIM_FM_RELAY, X86SIM_HID, X86SIM_AOT_AUTOUPDATE. Everything else comes
+//! X86SIM_JETSAM, X86SIM_AUDIO, X86SIM_OS_LOG, X86SIM_FM_RELAY, X86SIM_HID (auto|apple|own|0), X86SIM_BRIDGE (auto|apple|own|0), X86SIM_AOT_AUTOUPDATE. Everything else comes
 //! from cli/lib/config.sh (environment > x86sim.env > limits.env > defaults) and goes to the container's environment.
 pub mod container;
 pub mod jobs;
@@ -53,6 +53,12 @@ pub struct BootProc {
 
 pub fn boots() -> Vec<BootProc> {
     Proc::all().filter(|p| p.comm() == COMM).filter_map(|p| Some(BootProc { device: PathBuf::from(p.var("A64_DEVICE")?), pid: p.0 })).collect()
+}
+
+/// [`boots`] from crate::instance::proc_table (the hub's shared snapshot inside a page's poll): for what only shows
+pub fn boots_seen() -> Vec<BootProc> {
+    let t = crate::instance::proc_table();
+    t.iter().filter(|(_, r)| r.comm == COMM).filter_map(|(p, _)| Some(BootProc { device: PathBuf::from(Proc(*p).var("A64_DEVICE")?), pid: *p })).collect()
 }
 
 /// A boot of `dev` runs (starting, or watching its phone)
@@ -638,12 +644,28 @@ impl Boot {
 
     /// The device's job list (jobs.rs), its pairing, then mksimdevice
     fn write_device(&mut self, dev: &Path, fm_mac: &str, extra: &[String]) -> Result<jobs::Features> {
-        let hid_problem = crate::applesim::problem(Some(self.platform));
-        if let Some(p) = &hid_problem {
-            warn!("NO INPUT on this phone (no touches, keys or buttons): {p}");
+        // input, decided at every boot (a user who sets up Xcode.xip later gets Apple's at the next boot): Apple's
+        // SimulatorHID when its parts are set up, else x86Sim's own (applesim::hid; X86SIM_HID=auto|apple|own|0)
+        let hid = crate::applesim::hid(self.platform, &self.cfg.var("X86SIM_HID"));
+        match &hid {
+            crate::applesim::Hid::None(why) => warn!("NO INPUT on this phone (no touches, keys or buttons): {why}"),
+            crate::applesim::Hid::Own(_) if crate::applesim::problem(Some(self.platform)).is_some() => {
+                info!("input: {} (Apple's from Xcode.xip is not set up: {})", hid.describe(), crate::applesim::FIX)
+            }
+            _ => info!("input: {}", hid.describe()),
         }
-        let hid = hid_problem.is_none() && self.cfg.var("X86SIM_HID") != "0";
-        let mut jobs = jobs::list(self.platform, &self.hostdir, &self.cfg.or("A64_JOBS", "std"), !fm_mac.is_empty(), hid);
+        // simctl's app commands (install, launch, terminate, listapps, openurl, push, ...), decided the same way: Apple's
+        // CoreSimulatorBridge when its parts are set up, else x86Sim's own in host/openurl (applesim::bridge;
+        // X86SIM_BRIDGE=auto|apple|own|0)
+        let bridge = crate::applesim::bridge(self.platform, &self.cfg.var("X86SIM_BRIDGE"));
+        match &bridge {
+            crate::applesim::Bridge::None(why) => warn!("NO APP COMMANDS on this phone (install, launch, openurl, ...): {why}"),
+            crate::applesim::Bridge::Own if crate::applesim::bridge(self.platform, "auto") == crate::applesim::Bridge::Own => {
+                info!("app commands: {} (Apple's CoreSimulatorBridge from Xcode.xip is not set up: {})", bridge.describe(), crate::applesim::FIX)
+            }
+            _ => info!("app commands: {}", bridge.describe()),
+        }
+        let mut jobs = jobs::list(self.platform, &self.hostdir, &self.cfg.or("A64_JOBS", "std"), !fm_mac.is_empty(), matches!(hid, crate::applesim::Hid::Apple(_)));
         let f = jobs::features(dev);
         if !f.changed.is_empty() {
             info!("features changed from the defaults: {}", f.changed.join(" "));
@@ -685,6 +707,10 @@ impl Boot {
         let mut env = self.cfg.env.clone();
         env.insert("X86SIM_NODT".into(), self.cfg.all.get("X86SIM_NODT").cloned().unwrap_or_else(|| "all".into()));
         env.insert("X86SIM_JOBLOG".into(), "1".into());
+        // mksimdevice points backboardd at the SimulatorHID chosen above (the job list matches it) and adds the Bridge chosen
+        // above, both as chosen here (the paths too: the parts may change in between), and records them in sim.env
+        env.insert(crate::applesim::HID_USE.into(), hid.record());
+        env.insert(crate::applesim::BRIDGE_USE.into(), bridge.record());
         crate::mksimdevice::make(dev, &jobs, &crate::mksimdevice::Env::of(&env)).map_err(|e| fail(1, format!("x86sim boot: mksimdevice: {e:#}")))?;
         Ok(f)
     }
@@ -895,7 +921,9 @@ impl Boot {
         if self.platform != "ios" || self.cfg.var("A64_BOOTSTRAP_DONE") == "1" {
             pre += "SIMHOST_BOOTSTRAP_DONE=1 ";
         }
-        let envs: String = senv.iter().map(|l| format!("\"{l}\" ")).collect();
+        // (sim.env's records of the boot's choices are for x86sim's own commands, not launchd_sim's environment)
+        let records = [crate::applesim::HID_USE, crate::applesim::BRIDGE_USE].map(|k| format!("{k}="));
+        let envs: String = senv.iter().filter(|l| !records.iter().any(|r| l.starts_with(r.as_str()))).map(|l| format!("\"{l}\" ")).collect();
         let cmd = format!(
             "{pre}exec \"{DV}{}/host/simhost/simhost\" /usr/bin/env {envs}{} \"{DV}{}/sbin/launchd_sim\" \"{DV}{}/data/var/run/launchd_bootstrap.plist\"\n",
             root.display(),

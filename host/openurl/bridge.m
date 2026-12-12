@@ -111,7 +111,13 @@ static NSDictionary* bridgeCall(NSDictionary* q) {
 	if (!r) return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"no routine %@", q[@"routine"]] };
 	mach_port_t port = MACH_PORT_NULL;
 	kern_return_t kr = bootstrap_look_up(bootstrap_port, "com.apple.CoreSimulator.host_support", &port);
-	if (kr) return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"no CoreSimulatorBridge (look up: %d)", kr] };
+	if (kr) {
+		// X86SIM_BRIDGE=none: the boot found neither (X86SIM_BRIDGE=apple without Apple's parts; else it picks x86Sim's own)
+		const char* b = getenv("X86SIM_BRIDGE");
+		return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"no CoreSimulatorBridge (look up: %d)%s", kr, b && !strcmp(b, "none") ?
+			": X86SIM_BRIDGE=apple and Apple's simulator parts from Xcode are not set up (x86sim account download-xcode), "
+			"or unset X86SIM_BRIDGE for x86Sim's own" : ""] };
+	}
 	const int has_obj = strchr(r->in, 'o') != NULL;
 	NSData* arch = nil;
 	if (has_obj) {
@@ -270,7 +276,7 @@ static BOOL bridgeRunning(NSString* bid) {
 // OPEN (visionOS): FrontBoard's terminate completion never reaches the Bridge here, and the Bridge stays blocked in its
 // terminate handler: every request after it went unanswered. Until that is fixed, a visionOS terminate goes to
 // RunningBoard directly (what the Bridge's FrontBoard call ends in), as x86Sim did before, and the Bridge is not asked.
-#if TARGET_OS_VISION
+// (x86Sim's own terminate, own.m, ends in it too when FrontBoard has not)
 static NSDictionary* rbsTerminateApp(NSString* bid) {
 	if (!bridgeRunning(bid)) return @{ @"ok": @NO, @"error": @"found nothing to terminate",
 		@"nserror": @{ @"error_domain": NSPOSIXErrorDomain, @"error_code": @3,
@@ -287,7 +293,6 @@ static NSDictionary* rbsTerminateApp(NSString* bid) {
 	BOOL ok = req && MSG(BOOL, id, SEL, NSError* __autoreleasing*)(req, sel_getUid("execute:"), &err);
 	return ok ? @{ @"ok": @YES } : @{ @"ok": @NO, @"error": err.description ?: @"RBSTerminateRequest failed" };
 }
-#endif
 static NSDictionary* bridgeTerminate(NSString* bid) {
 #if TARGET_OS_VISION
 	NSDictionary* v = rbsTerminateApp(bid);
@@ -351,7 +356,7 @@ static NSDictionary* bridgePush(NSString* bid, NSDictionary* payload) {
 	return bridgeError(r) ? bridgeFail(r) : @{ @"ok": @YES };
 }
 
-// install / uninstall / open: the log lines core apps.rs (install / uninstall) and simtouch wait for
+// install / uninstall: the log lines core apps.rs waits for
 static void bridgeInstall(NSString* path) {
 	NSString* bid = [[NSBundle bundleWithPath:path] bundleIdentifier];
 	NSDictionary* r = bridgeCall(@{ @"routine": @"install_app", @"strings": @[ path ], @"object": @{}, @"timeout": @300 });
@@ -365,9 +370,9 @@ static void bridgeUninstall(NSString* bid) {
 	fprintf(logf_, "uninstall %s: %s %s\n", bid.UTF8String, e ? "failed" : "ok", e.UTF8String ?: "");
 	fflush(logf_);
 }
-static void bridgeOpenURL(NSString* u) {
+// simctl openurl: open_url (the request core simctl.rs open_url waits for)
+static NSDictionary* bridgeOpenURL(NSString* u) {
+	if (![u isKindOfClass:NSString.class] || ![NSURL URLWithString:u]) return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"not a URL: %@", u] };
 	NSDictionary* r = bridgeCall(@{ @"routine": @"open_url", @"strings": @[ u ] });
-	NSString* e = bridgeError(r);
-	fprintf(logf_, "openurl %s: %s\n", u.UTF8String, e ? [@"error " stringByAppendingString:e].UTF8String : "ok");
-	fflush(logf_);
+	return bridgeError(r) ? bridgeFail(r) : @{ @"ok": @YES };
 }

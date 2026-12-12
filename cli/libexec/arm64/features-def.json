@@ -63,11 +63,23 @@
      "desc": "Inspect Safari pages and apps' web views (x86sim inspect, the viewer's Inspect button). Nothing runs until you inspect.",
      "tech": "webinspectord (the runtime's Remote Web Inspector relay), on demand: the launcher wakes it at the first inspect (an XPC message through host/openurl) and libsimshim binds its debugger socket at /run/user/<uid>/x86sim-rwi-<UDID>.sock; it exits when the last inspector leaves. Measured: no process while nobody inspects; 40 MB RSS / 21 MB PSS while inspecting. Off: no Web Inspector, no web_* MCP tools.",
      "add_jobs": ["com.apple.webinspectord"],
-     "chunks": ["/webinspectord"], "cost_mb": 21, "when": "use"}
+     "chunks": ["/webinspectord"], "cost_mb": 21, "when": "use"},
+    {"id": "homekit", "title": "Home", "default": true,
+     "desc": "HomeKit for apps. Off: apps asking for homes get no answer.",
+     "tech": "homed (HomeKit's daemon), on demand, as in Apple's simulator: HMHomeManager reports 0 homes and addHome is refused (HMError 2040). Measured on a 23-phone XCUITest host (issue #308): ~0.02 core per phone once started. Off: HMHomeManager never reports its homes (no homeManagerDidUpdateHomes), as before x86Sim ran homed.",
+     "jobs": ["com.apple.homed"], "when": "use"},
+    {"id": "gamecenter", "title": "Game Center", "default": true,
+     "desc": "Game Center for apps. Off: sign-in and leaderboards fail at once.",
+     "tech": "gamed (Game Center), on demand, as in Apple's simulator: without an account the authenticate handler is never called back and loads answer notAuthenticated. Off: GKLocalPlayer's authenticateHandler fails at once (GKError 6) and leaderboard / achievement loads with GKError 3.",
+     "jobs": ["com.apple.gamed"], "when": "use"},
+    {"id": "marketplace", "title": "App marketplaces", "default": true,
+     "desc": "MarketplaceKit for apps. Off: AppDistributor answers an error at once.",
+     "tech": "managedappdistributiond (MarketplaceKit), on demand. After an app install it exits at once and launchd starts it again every ~10 s (~0.15 s CPU each), as in Apple's simulator: on a pool that installs apps all day that is CPU for nothing. Off: AppDistributor.current fails at once (error Unknown) where Apple's simulator never answers for a simctl-installed app.",
+     "jobs": ["com.apple.managedappdistributiond"], "when": "use"}
   ],
   "presets": {
     "full": {},
-    "lean": {"wallpaper": false, "spotlight": false, "siri": false, "widgets": false},
-    "minimal": {"wallpaper": false, "spotlight": false, "siri": false, "widgets": false, "maps": false, "photos": false, "files": false, "location": false}
+    "lean": {"wallpaper": false, "spotlight": false, "siri": false, "widgets": false, "homekit": false, "gamecenter": false, "marketplace": false},
+    "minimal": {"wallpaper": false, "spotlight": false, "siri": false, "widgets": false, "homekit": false, "gamecenter": false, "marketplace": false, "maps": false, "photos": false, "files": false, "location": false}
   }
 }

@@ -47,6 +47,7 @@ core.[0-9]*
 !/host/simfb/SimFramebuffer.framework/
 !/host/simfb/arm64/SimFramebuffer.framework/
 !/host/indigohid/arm64/X86SimHinge.framework/
+!/host/simhid/arm64/SimulatorHID.framework/
 # Platforms 1: the tvOS and watchOS builds of the same (X86SIM_PLATFORM=tvos|watchos build/mac-build-arm64-shims.sh)
 !/host/simaudio/arm64-tvos/libsimaudio.dylib
 !/host/simaudio/arm64-watchos/libsimaudio.dylib
@@ -54,10 +55,13 @@ core.[0-9]*
 !/host/simshim/arm64-watchos/compat/libsimshim.dylib
 !/host/simfb/arm64-tvos/SimFramebuffer.framework/
 !/host/simfb/arm64-watchos/SimFramebuffer.framework/
+!/host/simhid/arm64-tvos/SimulatorHID.framework/
+!/host/simhid/arm64-watchos/SimulatorHID.framework/
 # Platforms 2: and the visionOS builds (X86SIM_PLATFORM=xros)
 !/host/simaudio/arm64-xros/libsimaudio.dylib
 !/host/simshim/arm64-xros/compat/libsimshim.dylib
 !/host/simfb/arm64-xros/SimFramebuffer.framework/
+!/host/simhid/arm64-xros/SimulatorHID.framework/
 # release build outputs (build/release/build.sh, appimage.sh)
 /build/release/out/
 

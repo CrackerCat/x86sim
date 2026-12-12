@@ -276,7 +276,7 @@ pub fn configuration(c: &Config) -> Vec<u8> {
         ("formatVersion", Ns::Int(2)),
         ("gatherLocalizableStringsData", Ns::Bool(false)),
         ("hangDetectionPolicy", Ns::Obj(&["XCTHangDetectionPolicy", "NSObject"], vec![("detectionEnabled", Ns::Bool(false)), ("durationThreshold", Ns::Real(1.0)), ("severity", Ns::Int(0))])),
-        ("inProcessParallelizationEnabled", Ns::Bool(true)),
+        ("inProcessParallelizationEnabled", Ns::Bool(in_process_parallel(t))),
         ("initializeForMultiDevice", Ns::Bool(false)),
         ("initializeForUITesting", Ns::Bool(ui)),
         ("leaksCheckingMode", Ns::Int(0)),
@@ -333,6 +333,14 @@ pub fn configuration(c: &Config) -> Vec<u8> {
         ("userAttachmentLifetime", Ns::Int(lifetime(t, "UserAttachmentLifetime"))),
     ];
     archive(&Ns::Obj(&["XCTestConfiguration", "NSObject"], f))
+}
+
+/// Honor an .xctestrun's InProcessParallelizationEnabled (either casing, #319);
+/// default true when omitted (matches Swift Testing / Xcode default when unspecified).
+fn in_process_parallel(t: &Spec) -> bool {
+    t.opt_flag("InProcessParallelizationEnabled")
+        .or_else(|| t.opt_flag("inProcessParallelizationEnabled"))
+        .unwrap_or(true)
 }
 
 /// testBundleRelativePath: a hosted bundle's path in its host app (PlugIns/<name>.xctest)
@@ -612,5 +620,19 @@ mod tests {
         assert_eq!(launch_words(&v(&["-ProbeFrench YES", "-a"])), v(&["-ProbeFrench", "YES", "-a"]));
         assert_eq!(rel_bundle("/V/x/App.app/PlugIns/T.xctest"), Some("PlugIns/T.xctest".into()));
         assert_eq!(rel_bundle("/V/x/T.xctest"), None);
+    }
+
+    /// issue #319: honor InProcessParallelizationEnabled from .xctestrun (both casings)
+    #[test]
+    fn in_process_parallelization_from_xctestrun() {
+        let mut t = Spec { name: "T".into(), ..Default::default() };
+        assert!(in_process_parallel(&t));
+        t.d.insert("InProcessParallelizationEnabled".into(), plist::Value::Boolean(false));
+        assert!(!in_process_parallel(&t));
+        t.d.insert("InProcessParallelizationEnabled".into(), plist::Value::Boolean(true));
+        assert!(in_process_parallel(&t));
+        t.d.remove("InProcessParallelizationEnabled");
+        t.d.insert("inProcessParallelizationEnabled".into(), plist::Value::Boolean(false));
+        assert!(!in_process_parallel(&t));
     }
 }

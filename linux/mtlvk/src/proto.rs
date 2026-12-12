@@ -78,6 +78,12 @@ pub const C_RE_VIEWPORTS: u32 = 52;
 pub const C_RE_SCISSORS: u32 = 53;
 /// The last render encoder command: a new one takes the next number and moves this.
 pub const C_RE_LAST: u32 = C_RE_SCISSORS;
+/// {u32 count, u32 pad, u64 ids[count]}: buffers and textures the command buffer's shaders may reach without a
+/// command naming them (an argument buffer's, a used heap's). Only sent where HELLO offered FEATURE_TOUCH.
+pub const C_TOUCH: u32 = 60;
+
+/// HELLO's reply ends with a u32 of these: what this mtlvk takes beyond version 1 of the protocol.
+pub const FEATURE_TOUCH: u32 = 1;
 
 pub const MAX_COLOR: usize = 8;
 

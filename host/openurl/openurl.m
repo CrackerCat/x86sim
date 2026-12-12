@@ -1,10 +1,11 @@
-// x86Sim: opens URLs in the simulator for tests (as `xcrun simctl openurl`). Run as a job:
-//   openurl=host/openurl/openurl
-// then write a URL (one per line) to <device>/data/tmp/x86sim-openurl (the file is taken and removed);
-// cli/libexec/simtouch.py openurl <url> does that. Log: <device>/data/var/log/x86sim-openurl.log. (Not the prefix's
-// /private/var/tmp: a file written there from Linux, into the overlay's upper directory, is not seen inside.)
+// x86Sim: the device side of simctl's app commands (openurl, install, launch, ...) and settings, the job
+// com.x86sim.openurl. Requests come as lines in <device>/data/tmp/x86sim-openurl (the file is taken and removed; core
+// openurl.rs writes them), answers go to <device>/data/var/log/x86sim-openurl.log. (Not the prefix's /private/var/tmp:
+// a file written there from Linux, into the overlay's upper directory, is not seen inside.) The app commands go to
+// Apple's CoreSimulatorBridge (bridge.m) or, on a phone without it, to x86Sim's own code (own.m): the boot's choice
+// (core applesim::bridge) comes as this job's X86SIM_BRIDGE.
 //
-// The app is asked to open the URL through FrontBoard (FBSOpenApplicationService, SpringBoard's open-application
+// x86Sim's own opens a URL through FrontBoard (FBSOpenApplicationService, SpringBoard's open-application
 // service, with the URL as the payload), which is what lsd itself does once it has picked the app. Going through
 // lsd (LSApplicationWorkspace openURL:) made lsd abort: for a request from another process lsd passes the caller's
 // RBSProcessHandle as clientHandle, and it had none for a launchd job. A line starting with
@@ -35,15 +36,18 @@ static void openViaLS(NSURL* url, NSString* u) {
 
 // x86Sim: simctl's other app commands, as CoreSimulatorBridge does them inside a Mac's device. A request is one line
 // "req <id> <json>" with "cmd"; the answer is one log line "result <id> <json>" (core openurl.rs waits for it).
-//   launch     {bundle, args, env, stdout, stderr, waitForDebugger, terminate}: FBSOpenApplicationService with the
-//              Bridge's debug options (__DebugOptions: __Arguments, __Environment, __StandardOutPath/__StandardErrorPath
-//              for --console, __WaitForDebugger); terminate = terminate_running_process first. Answer: pid.
-//   terminate  {bundle}: -[FBSSystemService terminateApplication:forReason:andReport:withDescription:completion:]
-//   container  {bundle}: LSApplicationProxy bundleURL / dataContainerURL / groupContainerURLs (get_app_container)
-//   listapps   {}: every installed app (LSApplicationWorkspace allInstalledApplications), as simctl listapps
-//   push       {bundle, payload}: +[UNNotificationRequest requestWithIdentifier:pushPayload:bundleIdentifier:] added
-//              through a UNUserNotificationCenter for that bundle (entitlement ...usernotifications.notification-simulator)
-//   location   {lat, lon} or {clear}: CLSimulationManager (locationd's simulation interface)
+// launch, terminate, container, listapps, push, openurl, location and ui / keychain (devctl.m) go to Apple's
+// CoreSimulatorBridge (bridge.m), or to x86Sim's own code (own.m) when the boot chose it (X86SIM_BRIDGE=own).
+//   launch     {bundle, args, env, stdout, stderr, waitForDebugger, terminate, suspended, url}: launch_app; own:
+//              FBSOpenApplicationService with the Bridge's debug options (__DebugOptions: __Arguments, __Environment,
+//              __StandardOutPath/__StandardErrorPath for --console, __WaitForDebugger). Answer: pid.
+//   terminate  {bundle}: terminate_app; own: -[FBSSystemService terminateApplication:...], then RunningBoard
+//   container  {bundle}: app_info; own: LSApplicationProxy bundleURL / dataContainerURL / groupContainerURLs
+//   listapps   {}: list_apps; own: LSApplicationWorkspace allInstalledApplications, as simctl listapps
+//   push       {bundle, payload}: send_push_notification; own: +[UNNotificationRequest
+//              requestWithIdentifier:pushPayload:bundleIdentifier:] through a UNUserNotificationCenter for that bundle
+//   openurl    {url}: open_url; own: FrontBoard's open of the app that claims the scheme, the URL as its payload
+//   location   {lat, lon} or {clear}: CoreSimulatorBridge's, or CLSimulationManager (locationd's simulation interface)
 //   privacy    {action: grant|revoke|reset, service, bundle}: simctl privacy (location: CLLocationManager's
 //              authorization SPI to locationd; other services: TCC)
 //   addmedia   {paths}: PHPhotoLibrary performChangesAndWait: creationRequestForAssetFrom{Image,Video}AtFileURL:
@@ -61,6 +65,8 @@ static NSString* devPath(NSString* p) { return [p hasPrefix:@"/"] ? p : [home_ s
 
 // x86Sim: CoreSimulator's side of Apple's CoreSimulatorBridge (host_support MIG): simctl's app commands, location
 #include "bridge.m"
+// x86Sim: the same commands with x86Sim's own code, for a phone without Apple's Bridge (X86SIM_BRIDGE=own: ownParts)
+#include "own.m"
 
 // Inputs 2: simctl spawn. {path, args, env, stdout, stderr}: posix_spawn in the device (this job's bootstrap, so the
 // program reaches the device's services), stdout / stderr to those files (device paths, relative to the data
@@ -135,7 +141,7 @@ static NSDictionary* location(NSDictionary* q) {
 	// set / clear / list / run go to Apple's CoreSimulatorBridge as simctl location does (set_location_lat_lon,
 	// clear_location, get_available_location_scenarios, set_location_scenario); a route of waypoints (start) is
 	// still CLSimulationManager here
-	if (!q[@"points"]) {
+	if (!q[@"points"] && !ownParts()) {
 		NSDictionary* r = nil;
 		if ([q[@"list"] boolValue]) {
 			r = bridgeCall(@{ @"routine": @"get_available_location_scenarios" });
@@ -156,7 +162,8 @@ static NSDictionary* location(NSDictionary* q) {
 	if (!m) return @{ @"ok": @NO, @"error": @"no CLSimulationManager" };
 	if ([q[@"list"] boolValue]) {
 		NSMutableArray* names = [NSMutableArray new];
-		for (id u in scenarioURLs(m)) [names addObject:scenarioName(m, u)];
+		// as the Bridge's: {name, localizedName} (core simctl.rs lists localizedName and runs by name)
+		for (id u in scenarioURLs(m)) [names addObject:@{ @"name": scenarioName(m, u), @"localizedName": scenarioName(m, u) }];
 		return @{ @"ok": @YES, @"scenarios": names };
 	}
 	MSG(void, id, SEL)(m, sel_getUid("stopLocationSimulation"));
@@ -290,6 +297,8 @@ static NSDictionary* addMedia(NSArray* paths) {
 // x86Sim: simctl ui / status_bar / pbcopy / pbpaste / keychain, language (cli/libexec/devctl.py)
 #include "devctl.m"
 
+static NSDictionary* dispatchRequest(NSDictionary* q);
+
 static void request(NSString* rest) {
 	NSRange sp = [rest rangeOfString:@" "];
 	if (sp.location == NSNotFound) return;
@@ -297,13 +306,27 @@ static void request(NSString* rest) {
 	NSData* j = [[rest substringFromIndex:sp.location + 1] dataUsingEncoding:NSUTF8StringEncoding];
 	NSDictionary* q = [NSJSONSerialization JSONObjectWithData:j options:0 error:nil];
 	if (![q isKindOfClass:NSDictionary.class]) { answer(rid, @{ @"ok": @NO, @"error": @"bad request" }); return; }
+	// a request a handler can't take (a field of the wrong type: an Objective-C exception) is answered as an error;
+	// uncaught it ended this job, and every app command after it went unanswered until the next boot
+	NSDictionary* r;
+	@try {
+		r = dispatchRequest(q);
+	} @catch (NSException* e) {
+		r = @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@: %@ (%@)", q[@"cmd"], e.reason ?: @"?", e.name] };
+	}
+	answer(rid, r);
+}
+
+static NSDictionary* dispatchRequest(NSDictionary* q) {
 	NSString* c = q[@"cmd"];
 	NSDictionary* r;
-	if ([c isEqual:@"launch"]) r = bridgeLaunch(q);
-	else if ([c isEqual:@"terminate"]) r = bridgeTerminate(q[@"bundle"]);
-	else if ([c isEqual:@"container"]) r = bridgeContainer(q[@"bundle"]);
-	else if ([c isEqual:@"listapps"]) r = bridgeListApps();
-	else if ([c isEqual:@"push"]) r = bridgePush(q[@"bundle"], q[@"payload"]);
+	BOOL own = ownParts();
+	if ([c isEqual:@"launch"]) r = own ? ownLaunch(q) : bridgeLaunch(q);
+	else if ([c isEqual:@"terminate"]) r = own ? ownTerminate(q[@"bundle"]) : bridgeTerminate(q[@"bundle"]);
+	else if ([c isEqual:@"container"]) r = own ? ownContainer(q[@"bundle"]) : bridgeContainer(q[@"bundle"]);
+	else if ([c isEqual:@"listapps"]) r = own ? ownListApps() : bridgeListApps();
+	else if ([c isEqual:@"push"]) r = own ? ownPush(q[@"bundle"], q[@"payload"]) : bridgePush(q[@"bundle"], q[@"payload"]);
+	else if ([c isEqual:@"openurl"]) r = own ? ownOpenURL(q[@"url"]) : bridgeOpenURL(q[@"url"]);
 	else if ([c isEqual:@"location"]) r = location(q);
 	else if ([c isEqual:@"privacy"]) r = privacy(q);
 	else if ([c isEqual:@"xpcping"]) r = xpcPing(q[@"service"]);
@@ -317,7 +340,7 @@ static void request(NSString* rest) {
 	}
 	else if ((r = devctlRequest(c, q))) {}
 	else r = @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"unknown cmd %@", c] };
-	answer(rid, r);
+	return r;
 }
 
 // x86Sim: a Linux system call (Darling processes are Linux processes): under libarm64jit, "svc #0xfffe" is one, with
@@ -484,18 +507,21 @@ int main(void) {
 					if ([u hasPrefix:@"app "]) {
 						NSArray* f = [[u substringFromIndex:4] componentsSeparatedByString:@"\t"];
 						NSString* bid = [f[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-						NSDictionary* r = bridgeLaunch(@{ @"bundle": bid, @"args": [f subarrayWithRange:NSMakeRange(1, f.count - 1)] });
+						NSDictionary* q = @{ @"bundle": bid, @"args": [f subarrayWithRange:NSMakeRange(1, f.count - 1)] };
+						NSDictionary* r = ownParts() ? ownLaunch(q) : bridgeLaunch(q);
 						fprintf(logf_, "openurl %s -> %s: %s\n", bid.UTF8String, bid.UTF8String, [r[@"ok"] boolValue] ? "ok" : [r[@"error"] description].UTF8String);
 						fflush(logf_);
 						continue;
 					}
 					// "install <path>" (absolute, or relative to the device's data directory), "uninstall <bundle id>"
 					if ([u hasPrefix:@"install "]) {
-						bridgeInstall(devPath([[u substringFromIndex:8] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]));
+						NSString* p = devPath([[u substringFromIndex:8] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]);
+						if (ownParts()) ownInstall(p); else bridgeInstall(p);
 						continue;
 					}
 					if ([u hasPrefix:@"uninstall "]) {
-						bridgeUninstall([[u substringFromIndex:10] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]);
+						NSString* bid = [[u substringFromIndex:10] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+						if (ownParts()) ownUninstall(bid); else bridgeUninstall(bid);
 						continue;
 					}
 					BOOL ls = [u hasPrefix:@"ls "];
@@ -503,7 +529,11 @@ int main(void) {
 					if (!u.length) continue;
 					NSURL* url = [NSURL URLWithString:u];
 					if (!url) { fprintf(logf_, "openurl %s: not a URL\n", u.UTF8String); fflush(logf_); continue; }
-					if (ls) openViaLS(url, u); else bridgeOpenURL(u);
+					if (ls) { openViaLS(url, u); continue; }
+					// (a bare URL line: the old way, answered only in the log; core simctl.rs open_url sends "openurl")
+					NSDictionary* r = ownParts() ? ownOpenURL(u) : bridgeOpenURL(u);
+					fprintf(logf_, "openurl %s: %s\n", u.UTF8String, [r[@"ok"] boolValue] ? "ok" : [@"error " stringByAppendingString:[r[@"error"] description]].UTF8String);
+					fflush(logf_);
 				}
 			}
 		}

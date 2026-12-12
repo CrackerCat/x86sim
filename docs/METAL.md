@@ -52,12 +52,23 @@ Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfac
   (`VK_EXT_external_memory_dma_buf`; darlingserver seals its memfds `F_SEAL_SHRINK`, which udmabuf requires). Only where
   that is refused too (no or no access to `/dev/udmabuf`, a range past its `size_limit_mb`, `MTLVK_UDMABUF=0`) mtlvk
   mirrors the buffer around each command buffer, and if Darling only has a snapshot fd, metalhostd copies
-  (`BUF_WRITE`/`BUF_READ`). Textures live in mtlvk; replaceRegion/getBytes of Private textures go through a staging
+  (`BUF_WRITE`/`BUF_READ`). Only the mirrors a command buffer reaches are copied (to the GPU before it, back after
+  it): the buffers its commands name, those behind the textures they name, and what its shaders reach without a
+  command naming it, which metalhostd reports at commit as one `C_TOUCH` (`host/metalhostd/vkmtl_reach.h`: the
+  resources an argument encoder wrote into an argument buffer that is bound or `useResource:`d, transitively, and
+  every resource of a heap the command buffer `useHeap:`d); a mirror's GPU address in `setBytes` data counts too.
+  A metalhostd older than protocol version 2 reports none of this, and mtlvk then copies every mirror around every
+  command buffer. `MTLVK_MIRROR_ALL=1` does that for every client (for an app that reaches buffers some other way,
+  e.g. addresses it wrote into a buffer itself without `useResource:`); `MTLVK_NO_IMPORT=1` mirrors every buffer
+  (the path of a device that imports nothing, such as Dozen, on any GPU: `mtlvk selftest-compute` tests it this
+  way). Textures live in mtlvk; replaceRegion/getBytes of Private textures go through a staging
   blit.
 - **Protocol**: `host/metalhostd/vkmtl_proto.h` (mirrored by `linux/mtlvk/src/proto.rs`): 16-byte header, requests with
   seq get replies, `CB_COMMIT` carries a list of commands (copies, fill, mipmaps, render pass, signal/wait, compute
   encoder BEGIN/state/dispatch/END), `EV_CB_DONE` comes back. Stage 4 added `LIB_NEW`, `FUNC_NEW`, `CPS_NEW`,
-  `SAMPLER_NEW`; `BUF_NEW`'s reply carries the buffer's GPU address.
+  `SAMPLER_NEW`; `BUF_NEW`'s reply carries the buffer's GPU address. HELLO carries the client's `VKMTL_VERSION`
+  and its reply ends with mtlvk's feature bits (`VKMTL_FEATURE_*`): an older client ignores them, and a client sends
+  a newer command (`C_TOUCH`) only to an mtlvk that offered it.
 - **Darling** (our forks' `x86sim` branches, [REPOS.md](REPOS.md); all marked `x86Sim:`):
   - darlingserver RPC `x86sim_memfd_for_region` (appended last in generate-rpc-wrappers.py so older clients keep their
     call numbers) + libsystem_kernel BSD syscall **599**: `fd = syscall(599, addr, len, &offset, &shared)` returns the
@@ -380,7 +391,16 @@ unimplemented.
   `-[MTLSimCommandBuffer commit]` in its own process (backboardd) to add a completed handler to every command
   buffer. A present copies the surface once every command buffer committed before its `SwapSubmit` has completed:
   the handler runs after mtlvk's `EV_CB_DONE`, and the surface's pages then hold the result. There is no fixed
-  delay. A newer present supersedes a waiting one, and a 1 s watchdog copies anyway if completions stop.
+  delay. A newer present supersedes a waiting one, and a 1 s watchdog copies anyway if completions stop. When the
+  GPU then finishes that present after all (a long first draw), simfb copies it again if no newer present came
+  (GitHub #309): the watchdog's copy may hold the surface's old content, or its top rows (the GPU's copy back from
+  VRAM overtakes the CPU's top-down copy), and a screen that stands still presents nothing that would replace it.
+- **Implicit sync for other processes.** A CPU reader's `IOSurfaceLock` waits on iosurfaced's per-surface count
+  (docs/protocols/IOSURFACE.md). metalhostd counts a command buffer from its commit, before it answers "scheduled";
+  backboardd's simfb also counts the surfaces its command buffers render to (the render passes' attachments) from
+  backboardd's own commit until the completion reaches it, since backboardd answers a screenshot request
+  (`CARenderServerRenderDisplay`, which XCUIScreen's screenshots and UIKit's snapshots use) without waiting for the
+  GPU and the reader's lock could otherwise beat the commit to metalhostd.
 - **Backpressure.** `SFBSwapchainSwapBegin` waits until fewer than `SIMFB_MAX_INFLIGHT` (default 1) of the display's
   presents still wait for the GPU, at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off). On Apple's
   simulator the render server cannot start a frame before a swapchain surface is free; without the wait backboardd
@@ -459,7 +479,7 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   scissor arrays (up to 16) and `newSharedEventHandle` are implemented.
 - Private-storage buffers are host memory (shared) for now; Private textures are real device-local images.
 - One mtlvk thread per connection executes requests in order; replies to sync calls wait behind earlier async work.
-- Compute gaps: `useHeap` (logged), `setStageInRegionWithIndirectBuffer` (the encoder keeps its region), pipeline
+- Compute gaps: `setStageInRegionWithIndirectBuffer` (the encoder keeps its region), pipeline
   reflection (answered nil), binary archives, function pointers / visible function tables, private buffers live in
   host memory. Argument encoders write the shader's struct layout (GPU addresses, resource IDs); indirect dispatch
   and `setStageInRegion` work. (A texture's `gpuResourceID` is the runtime's resource ID.)

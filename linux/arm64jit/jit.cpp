@@ -1009,6 +1009,7 @@ void GuestThread::ensure_stack(u64 requested) {
         return;
     }
     munmap((void *)(stack_base - kGuestStackGuard), kGuestStackGuard + stack_size);
+    note_freed_guest_stack(stack_base - kGuestStackGuard, stack_base + stack_size, tid);
     stack_base = (u64)stk + kGuestStackGuard;
     stack_size = want;
 }
@@ -1021,7 +1022,7 @@ void GuestThread::reset_after_unwind() {
     jit = make_jit(cfg);
     st = jit->GetStatePointers();
 }
-GuestThread::~GuestThread() { gbt_forget(this); susp_thread_fini(*this); gsample_forget(this); g_live_threads--; munmap((void *)(stack_base - kGuestStackGuard), kGuestStackGuard + stack_size); free(tsd); }
+GuestThread::~GuestThread() { gbt_forget(this); susp_thread_fini(*this); gsample_forget(this); g_live_threads--; munmap((void *)(stack_base - kGuestStackGuard), kGuestStackGuard + stack_size); note_freed_guest_stack(stack_base - kGuestStackGuard, stack_base + stack_size, tid); free(tsd); }
 
 NRet GuestThread::call(u64 pc, const u64 *ints, int nints, const u64 *fps, int nfps) {
     struct Saved {

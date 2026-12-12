@@ -47,9 +47,17 @@ fn run(a: &[String]) -> Result<i32> {
             }
             return Ok(0);
         }
-        "openurl" | "app" => {
-            let rest = a[1..].join(" ");
-            openurl::enqueue(&data, &if verb == "app" { format!("app {rest}") } else { rest }).with_context(|| verb.to_string())?;
+        "openurl" => {
+            // waits for the device's answer: a URL nothing opened fails (it used to exit 0, the error only in the log)
+            // (simctl's own message and exit status, without simtouch's prefix)
+            if let Err(e) = x86sim_core::simctl::open_url(&x86sim_core::simctl::Dev::new(data.parent().unwrap_or(Path::new("."))), &a[1..].join(" ")) {
+                eprintln!("{e:#}");
+                return Ok(x86sim_core::exit::code(&e));
+            }
+            return Ok(0);
+        }
+        "app" => {
+            openurl::enqueue(&data, &format!("app {}", a[1..].join(" "))).with_context(|| verb.to_string())?;
             return Ok(0);
         }
         "memwarn" => {

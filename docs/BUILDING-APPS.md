@@ -307,7 +307,7 @@ x86sim account logout
   table of contents' checksum, Apple's signature (the certificate chain up to Apple Root CA, pinned by fingerprint)
   and the archived checksum of its content. Then it builds the dev SDK from it (`x86sim dev setup sdk --xip`; XCTest's
   frameworks come with it), takes Apple's simulator parts the phones run (SimulatorHID, CoreSimulatorBridge, into
-  `~/.local/share/x86sim/applesim`) and xcresulttool, Xcode's 3D device models (the iPhone Duo's, into
+  `~/.local/share/x86sim/applesim`; without them a phone runs x86Sim's own SimulatorHID and app-command code) and xcresulttool, Xcode's 3D device models (the iPhone Duo's, into
   `~/.local/share/x86sim/devicemodels`) and compares Xcode's device types with x86Sim's (`--update-devicetypes` writes
   `cli/lib`). The `.xip` is kept unless `--delete-xip`; one already in the folder (same size) is checked and used
   again, not downloaded again.

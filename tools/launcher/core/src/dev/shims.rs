@@ -851,19 +851,20 @@ const PAGE: u64 = 0x4000;
 
 /// llvm-strip and llvm-install-name-tool put the string pool right after the indirect symbol table (4-byte entries):
 /// with an odd count it starts on a 4-byte boundary, and dyld refuses images built against a recent SDK ("mis-aligned
-/// LINKEDIT string pool"). Apple's tools pad it to 8; this does. Some(None): nothing to do; Some(fixed); None: can't
-/// (not a 64-bit image, signed, or the strings not last).
+/// LINKEDIT string pool"). Apple's tools pad it to 8; this does. A signed image that needs the padding loses its
+/// signature (the padding invalidates it; xtool signs the finished app). Some(None): nothing to do; Some(fixed); None:
+/// can't (not a 64-bit image, or the strings not last).
 fn align_thin(img: &[u8]) -> Option<Option<Vec<u8>>> {
     if le32(img, 0)? != MH_MAGIC_64 {
         return None;
     }
-    let (mut symtab, mut linkedit, mut signed) = (None, None, false);
+    let (mut symtab, mut linkedit, mut signature) = (None, None, None);
     let mut cmds = LoadCommands::new(img)?;
     for LoadCommand { off, cmd, .. } in cmds.by_ref() {
         match cmd {
             LC_SYMTAB => symtab = Some(off),
             LC_SEGMENT_64 if img.get(off + 8..off + 24)?.split(|&c| c == 0).next() == Some(b"__LINKEDIT") => linkedit = Some(off),
-            LC_CODE_SIGNATURE => signed = true,
+            LC_CODE_SIGNATURE => signature = Some(off),
             _ => {}
         }
     }
@@ -876,7 +877,11 @@ fn align_thin(img: &[u8]) -> Option<Option<Vec<u8>>> {
     if pad == 0 || strsize == 0 {
         return Some(None);
     }
-    if signed || stroff + strsize as usize != img.len() {
+    if let Some(sig) = signature {
+        let unsigned = unsign(img, sig, st, le)?;
+        return Some(Some(align_thin(&unsigned)?.unwrap_or(unsigned)));
+    }
+    if stroff + strsize as usize != img.len() {
         return None;
     }
     let mut f = [&img[..stroff], &vec![0; pad], &img[stroff..]].concat();
@@ -885,6 +890,30 @@ fn align_thin(img: &[u8]) -> Option<Option<Vec<u8>>> {
     f[le + 48..le + 56].copy_from_slice(&filesize.to_le_bytes());
     f[le + 32..le + 40].copy_from_slice(&vmsize.max(filesize.div_ceil(PAGE) * PAGE).to_le_bytes());
     Some(Some(f))
+}
+
+/// `img` without its code signature: LC_CODE_SIGNATURE dropped from the load commands and its blob cut off, __LINKEDIT
+/// ending with the strings. None unless the signature is the last load command and its blob the end of the file with
+/// only zero padding between the strings and it (the layout ld64 and llvm-install-name-tool write).
+fn unsign(img: &[u8], sig: usize, st: usize, le: usize) -> Option<Vec<u8>> {
+    let (ncmds, sizeofcmds) = (le32(img, 16)?, le32(img, 20)? as usize);
+    let size = le32(img, sig + 4)? as usize;
+    let (dataoff, datasize) = (le32(img, sig + 8)? as usize, le32(img, sig + 12)? as usize);
+    let strend = le32(img, st + 16)? as usize + le32(img, st + 20)? as usize;
+    // the strings end after the load commands (a stroff pointing into them would have the cut below index past the end)
+    if sig + size != 32 + sizeofcmds || sig < st.max(le) || strend < sig + size || dataoff + datasize != img.len() || strend > dataoff {
+        return None;
+    }
+    if img.get(strend..dataoff)?.iter().any(|&c| c != 0) {
+        return None;
+    }
+    let mut f = img[..strend].to_vec();
+    f[sig..sig + size].fill(0);
+    f[16..20].copy_from_slice(&(ncmds - 1).to_le_bytes());
+    f[20..24].copy_from_slice(&((sizeofcmds - size) as u32).to_le_bytes());
+    let filesize = (strend as u64).checked_sub(le64(&f, le + 40)?)?;
+    f[le + 48..le + 56].copy_from_slice(&filesize.to_le_bytes());
+    Some(f)
 }
 
 /// align_thin over a thin or fat file, in place; false when an image can't be fixed (the file is left alone)
@@ -971,17 +1000,23 @@ ld64.lld: error: duplicate symbol: _dup\n\
         assert_eq!(archive_member("a.o"), None);
     }
 
-    /// a 64-bit image: header, __LINKEDIT, LC_SYMTAB [, LC_CODE_SIGNATURE], symbols, `indirect` 4-byte entries, strings
+    const SIGNATURE: [u8; 16] = [0xFA, 0xDE, 0x0C, 0xC0, 0, 0, 0, 16, 0, 0, 0, 0, 0xAB, 0xAB, 0xAB, 0xAB];
+
+    /// a 64-bit image: header, __LINKEDIT, LC_SYMTAB [, LC_CODE_SIGNATURE], symbols, `indirect` 4-byte entries,
+    /// strings [, zero padding to 16 and the signature blob, as ld64 lays out a signed image]
     fn image(indirect: usize, signed: bool) -> Vec<u8> {
         let strings = b"\0_sym\0\0";
         let header = 32 + 72 + 24 + if signed { 16 } else { 0 };
         let symoff = header + (8 - header % 8) % 8;
         let stroff = symoff + 16 + 4 * indirect;
-        let mut b = vec![0u8; stroff + strings.len()];
+        let strend = stroff + strings.len();
+        let dataoff = strend.div_ceil(16) * 16;
+        let mut b = vec![0u8; if signed { dataoff + SIGNATURE.len() } else { strend }];
         let put32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
         let put64 = |b: &mut Vec<u8>, o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
         put32(&mut b, 0, MH_MAGIC_64);
         put32(&mut b, 16, if signed { 3 } else { 2 });
+        put32(&mut b, 20, (header - 32) as u32);
         put32(&mut b, 32, LC_SEGMENT_64);
         put32(&mut b, 36, 72);
         b[40..50].copy_from_slice(b"__LINKEDIT");
@@ -998,8 +1033,11 @@ ld64.lld: error: duplicate symbol: _dup\n\
         if signed {
             put32(&mut b, 128, LC_CODE_SIGNATURE);
             put32(&mut b, 132, 16);
+            put32(&mut b, 136, dataoff as u32);
+            put32(&mut b, 140, SIGNATURE.len() as u32);
+            b[dataoff..].copy_from_slice(&SIGNATURE);
         }
-        b[stroff..].copy_from_slice(strings);
+        b[stroff..strend].copy_from_slice(strings);
         b
     }
 
@@ -1015,8 +1053,7 @@ ld64.lld: error: duplicate symbol: _dup\n\
         assert_eq!((&fixed[stroff..], le64(&fixed, 64).unwrap()), (&b"\0_sym\0\0"[..], PAGE));
         assert!(align_thin(&fixed).unwrap().is_none(), "a second pass changes nothing");
         assert!(align_thin(&image(2, false)).unwrap().is_none());
-        assert!(align_thin(&image(1, true)).is_none(), "a signed misaligned image is refused");
-        assert!(align_thin(&image(2, true)).unwrap().is_none());
+        assert!(align_thin(&image(2, true)).unwrap().is_none(), "a signed aligned image keeps its signature");
 
         let dir = std::env::temp_dir().join(format!("x86sim-align-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1037,6 +1074,43 @@ ld64.lld: error: duplicate symbol: _dup\n\
         assert!(!align(&junk).unwrap());
         assert_eq!(std::fs::read(&junk).unwrap(), b"not a mach-o image");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// llvm-install-name-tool keeps a signed dylib's signature (pub's objective_c framework ships one); padding the
+    /// strings invalidates it, so the signature goes and the image is padded rather than left misaligned
+    #[test]
+    fn linkedit_padding_signed() {
+        let signed = image(1, true);
+        assert_eq!(le32(&signed, 120).unwrap() % 8, 4, "fixture should start misaligned");
+        let fixed = align_thin(&signed).unwrap().unwrap();
+        let unsigned = align_thin(&image(1, false)).unwrap().unwrap();
+        assert_eq!(le32(&fixed, 16).unwrap(), 2, "LC_CODE_SIGNATURE dropped from ncmds");
+        assert_eq!(le32(&fixed, 20).unwrap(), 72 + 24, "and from sizeofcmds");
+        assert_eq!(&fixed[128..144], &[0u8; 16], "its load command zeroed");
+        assert!(LoadCommands::new(&fixed).unwrap().all(|c| c.cmd != LC_CODE_SIGNATURE));
+        assert!(!fixed.windows(4).any(|w| w == &SIGNATURE[..4]), "the blob is cut off");
+        let stroff = le32(&fixed, 120).unwrap() as usize;
+        assert_eq!(stroff % 8, 0);
+        assert_eq!(&fixed[stroff..], b"\0_sym\0\0", "the strings end the file");
+        assert_eq!(le64(&fixed, 72).unwrap() + le64(&fixed, 80).unwrap(), fixed.len() as u64, "__LINKEDIT ends with them");
+        assert_eq!(fixed[stroff..], unsigned[le32(&unsigned, 120).unwrap() as usize..]);
+        assert!(align_thin(&fixed).unwrap().is_none(), "a second pass changes nothing");
+
+        let mut trailing = signed.clone();
+        trailing.extend([0u8; 8]);
+        assert!(align_thin(&trailing).is_none(), "a blob that is not the end of the file is refused");
+        let mut gap = signed.clone();
+        let strend = le32(&gap, 120).unwrap() as usize + 7;
+        gap[strend] = 1;
+        assert!(align_thin(&gap).is_none(), "non-padding between the strings and the blob is refused");
+        // strings that end inside LC_CODE_SIGNATURE (an empty blob at the end, zeros after them): refused, no panic
+        let mut inside = signed.clone();
+        inside[140..].fill(0);
+        inside[120..124].copy_from_slice(&132u32.to_le_bytes());
+        inside[124..128].copy_from_slice(&8u32.to_le_bytes());
+        let len = inside.len() as u32;
+        inside[136..140].copy_from_slice(&len.to_le_bytes());
+        assert!(align_thin(&inside).is_none(), "strings ending inside the load commands are refused");
     }
 
     #[test]
