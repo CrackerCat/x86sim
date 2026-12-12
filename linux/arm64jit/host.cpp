@@ -2001,7 +2001,7 @@ static const char *const kRuntimeOnly[] = {
     "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG",
     "UNMAPLOG", "CHECKLOG", "ICLOG", "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME",
     "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE", "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD",
-    "COUNT",
+    "COUNT", "SYSCALL_LOG",
 };
 u32 a64::device_conf_key_bits() { return g_conf_key_bits; }
 static void penv_file(const char *path, const char *b, bool device) {

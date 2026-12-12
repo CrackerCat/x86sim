@@ -256,6 +256,12 @@ void h_missing(GuestThread &t, u32 i);        // not provided by Darling: logs o
 // h_xnu_syscall (handlers.cpp). Before, a guest's raw syscall ran whatever thunk had that number (x86sim#264).
 constexpr u32 kXnuSvc = 0x80;
 void h_xnu_syscall(GuestThread &t, u32 i);
+// X86SIM_A64_SYSCALL_LOG (xnulog.cpp): log this call (slot: h_xnu_syscall's per-number index) with its arguments and
+// result; false when the setting is off or this number's first N calls were logged
+bool xnu_log_want(int slot);
+bool xnu_bad_pointer(long n, const u64 *args);  // a pointer argument of this call points at nothing (EFAULT)
+void xnu_log_call(GuestThread &t, long n, bool indirect, bool mach, const char *routed, const u64 *args, u64 r0, u64 r1,
+                  int err, u64 svc_pc);
 
 // Native -> guest: a native function pointer that runs guest function pc on the calling thread's Jit.
 const void *guest_callable(u64 pc);
