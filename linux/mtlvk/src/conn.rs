@@ -450,7 +450,7 @@ struct Mirror {
     sent: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
-/// x86Sim: the unit `Mirror::to_host` compares and copies back (a cache line).
+/// x86Sim: the unit `Mirror::to_host` compares (a cache line); in one that changed, the 4-byte words that did are stored.
 const MIRROR_CHUNK: usize = 64;
 
 impl Mirror {
@@ -490,15 +490,33 @@ impl Mirror {
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), self.ptr as *mut u8, self.len) };
             return;
         };
-        // SAFETY: the GPU buffer's `len` bytes; the host pages are written only through raw copies below.
+        // SAFETY: the GPU buffer's `len` bytes; the host pages are written only through raw stores below.
         let gpu = unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, self.len) };
+        let host = self.ptr as *mut u8;
         let mut at = 0;
         while at < self.len {
             let end = (at + MIRROR_CHUNK).min(self.len);
-            if gpu[at..end] != sent[at..end] {
-                // SAFETY: `at..end` lies inside both `len`-byte ranges.
-                unsafe { std::ptr::copy_nonoverlapping(gpu.as_ptr().add(at), (self.ptr as *mut u8).add(at), end - at) };
-                sent[at..end].copy_from_slice(&gpu[at..end]);
+            let (g, s) = (&gpu[at..end], &mut sent[at..end]);
+            if g != &*s {
+                // Within a changed chunk only the 4-byte words the GPU changed are stored: the guest's CPU may have
+                // written the chunk's other bytes while the command buffer ran (shared memory keeps both writers'
+                // bytes), and a whole-chunk copy would put the snapshot's back over them. As fast as the copy.
+                let mut i = 0;
+                while i + 4 <= g.len() {
+                    let w = u32::from_ne_bytes(g[i..i + 4].try_into().unwrap());
+                    if w != u32::from_ne_bytes(s[i..i + 4].try_into().unwrap()) {
+                        // SAFETY: `at + i..at + i + 4` lies inside the host mapping's `len` bytes.
+                        unsafe { std::ptr::write_unaligned(host.add(at + i) as *mut u32, w) };
+                    }
+                    i += 4;
+                }
+                for j in i..g.len() {
+                    if g[j] != s[j] {
+                        // SAFETY: `at + j` lies inside the host mapping's `len` bytes.
+                        unsafe { *host.add(at + j) = g[j] };
+                    }
+                }
+                s.copy_from_slice(g);
             }
             at = end;
         }
@@ -3450,7 +3468,91 @@ pub fn selftest(device: &Device) -> Res<()> {
         }
         println!("IOSurface sampled texture refresh ok");
     }
+    selftest_mirror_merge(device)?;
     selftest_shared_samplers(device, &mut s)
+}
+
+/// x86Sim (PR #351): a mirror copied back after a command buffer (`Mirror::to_host`) brings back what the GPU wrote
+/// and keeps what the guest's CPU wrote to the pages while the command buffer ran, in other cache lines, in the same
+/// cache line as a GPU write, and in a last line shorter than 64 bytes. The command buffer waits on an event the
+/// test signals after its CPU writes, so they land between the copy to the GPU and the copy back.
+fn selftest_mirror_merge(device: &Device) -> Res<()> {
+    const LEN: usize = 4096 + 20;
+    // (start, end) of what each side writes; the GPU's fills are 4-byte aligned, as vkCmdFillBuffer needs
+    const GPU: [(usize, usize); 3] = [(64, 80), (1024, 2048), (4100, LEN)];
+    const CPU: [(usize, usize, u8); 3] = [(80, 96, 0x22), (3001, 3010, 0x33), (4096, 4100, 0x44)];
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
+    let tx = Mutex::new(tx);
+    let mut s = State::new(
+        device.clone(),
+        Arc::new(move |op, _, p| {
+            let _ = tx.lock().unwrap().send((op, p));
+        }),
+    )?;
+    s.no_import = true;
+    s.handle(HELLO, &[], None);
+    // SAFETY: plain syscalls; the mapping is unmapped below.
+    let memfd = unsafe { libc::memfd_create(c"merge".as_ptr(), 0) };
+    unsafe { libc::ftruncate(memfd, LEN as i64) };
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), LEN, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
+    let host = |i: usize| unsafe { std::ptr::read_volatile(base.add(i)) };
+    let set = |a: usize, b: usize, v: u8| (a..b).for_each(|i| unsafe { std::ptr::write_volatile(base.add(i), v) });
+    set(0, LEN, 0x11);
+    let mut w = Wr::default();
+    w.u64(0x301).u64(LEN as u64).u64(0).u64(0).u32(1).u32(1);
+    // SAFETY: a dup of the memfd, owned by the handler.
+    let rep = s.handle(BUF_NEW, &w.0, Some(unsafe { OwnedFd::from_raw_fd(libc::dup(memfd)) })).unwrap();
+    if Rd::new(&rep).i32() != 0 || !s.mirrors.contains_key(&0x301) {
+        return Err("mirror merge: BUF_NEW did not make a mirror".into());
+    }
+    let mut w = Wr::default();
+    w.u64(0x302);
+    s.handle(QUEUE_NEW, &w.0, None);
+    let mut w = Wr::default();
+    w.u64(0x303).u32(1).u32(0);
+    s.handle(EVENT_NEW, &w.0, None);
+    let mut cmds = Wr::default();
+    let mut wt = Wr::default();
+    wt.u64(0x303).u64(1);
+    cmds.u32(C_WAIT).u32(wt.0.len() as u32).bytes(&wt.0);
+    for (a, b) in GPU {
+        let mut f = Wr::default();
+        f.u64(0x301).u64(a as u64).u64((b - a) as u64).u32(0xAA);
+        cmds.u32(C_FILL).u32(f.0.len() as u32).bytes(&f.0);
+    }
+    let mut w = Wr::default();
+    w.u64(0x302).u64(0x304).u32(1 + GPU.len() as u32).u32(0).bytes(&cmds.0);
+    s.handle(CB_COMMIT, &w.0, None);
+    for (a, b, v) in CPU {
+        set(a, b, v);
+    }
+    let mut w = Wr::default();
+    w.u64(0x303).u64(1);
+    s.handle(EVENT_SET, &w.0, None);
+    let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(20)).map_err(err("mirror merge completion"))?;
+    let mut r = Rd::new(&p);
+    let (_, status) = (r.u64(), r.u32());
+    let (mut lost_gpu, mut lost_cpu, mut other) = (0, 0, 0);
+    for i in 0..LEN {
+        let (g, c) = (GPU.iter().any(|&(a, b)| (a..b).contains(&i)), CPU.iter().find(|&&(a, b, _)| (a..b).contains(&i)));
+        match (g, c) {
+            (true, _) if host(i) != 0xAA => lost_gpu += 1,
+            (false, Some(&(_, _, v))) if host(i) != v => lost_cpu += 1,
+            (false, None) if host(i) != 0x11 => other += 1,
+            _ => {}
+        }
+    }
+    unsafe {
+        libc::munmap(base.cast(), LEN);
+        libc::close(memfd);
+    }
+    // MTLVK_MIRROR_CHANGED=0 copies the whole mirror back, over the CPU's writes: they are lost there
+    println!("mirror merge: status {status}, GPU bytes lost {lost_gpu}, CPU bytes lost {lost_cpu}{}, others changed {other}", if *MIRROR_CHANGED { "" } else { " (expected: MTLVK_MIRROR_CHANGED=0)" });
+    let lost_cpu = if *MIRROR_CHANGED { lost_cpu } else { 0 };
+    if status != 4 || lost_gpu + lost_cpu + other != 0 {
+        return Err(format!("mirror merge: status {status}, {lost_gpu} GPU bytes and {lost_cpu} CPU bytes lost, {other} others changed"));
+    }
+    Ok(())
 }
 
 /// x86Sim (issue #295): sampler objects of one descriptor share one state and index, on one connection and across
