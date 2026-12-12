@@ -67,6 +67,9 @@ running; `x86sim serve stop` stops the hub.
 `ln -s ~/.local/share/x86sim/x86sim.AppImage ~/.local/bin/x86sim`.
 
 ```sh
+x86sim update --check --json                  # AppImage only: exit 3 when a newer release is available
+x86sim update                                 # install it and list the phones to restart
+
 x86sim device models                          # the models a device can be
 x86sim device create --model "iPhone 17 Pro" work
 x86sim runtime list all                       # runtimes in Apple's catalogue

@@ -188,6 +188,61 @@ it stays in the sidebar afterwards. The same steps from a terminal: `x86sim.AppI
   libarm64jit.so; `strip --strip-debug` keeps the symbol). Data-format migrations, when needed, go in AppRun keyed on
   `setup.json`'s `done_version`.
 
+### From the command line
+
+`x86sim update [--check] [--channel stable|pre|auto] [--json]` runs the same check and verified AppImage
+replacement without opening the hub. The default, `auto`, follows the running version's channel. Use `stable`
+for full releases only or `pre` to include pre-releases. An older release never replaces a newer one.
+
+`--check` reports the current version, the newest release on the channel and whether there is an update. Without
+it, the command installs a newer release, prints its path and names any phones still running the old version.
+It leaves those phones running. Restart each with `x86sim restart NAME` when its work is done.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Up to date or installed successfully |
+| 1 | Check or installation failed |
+| 2 | Invalid arguments |
+| 3 | `--check` found an update |
+| 4 | The running AppImage file is unavailable (including in a checkout) |
+
+`--json` prints one object on stdout. `current`, `channel`, `latest` and `update_available` describe the check
+before installation. `latest` is null if there is no matching release and `update_available` is null if the check
+could not run or failed. `installed` is the new file's path, `restart_note` the reminder about running phones
+and `error` the failure message, each null when absent.
+
+For a daily unattended update, put these two files in `~/.config/systemd/user/`. The service uses the stable
+link created at first launch in the default data directory, so a versioned AppImage can change names.
+
+`x86sim-update.service`
+
+```ini
+[Unit]
+Description=Update the x86Sim AppImage
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/x86sim/x86sim.AppImage update
+```
+
+`x86sim-update.timer`
+
+```ini
+[Unit]
+Description=Check for x86Sim updates daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Run `systemctl --user daemon-reload` and `systemctl --user enable --now x86sim-update.timer`. The user's
+systemd manager must be running for the timer to fire. Check `journalctl --user -u x86sim-update.service`
+for the result and any phones to restart.
+
 ## 6. Build and CI
 
 - `build/release/deps-ubuntu.sh`: packages on Ubuntu 24.04 + clang 23 from apt.llvm.org (+ `/usr/include/asm` link:
