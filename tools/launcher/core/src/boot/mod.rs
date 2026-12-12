@@ -665,7 +665,7 @@ impl Boot {
             }
             _ => info!("app commands: {}", bridge.describe()),
         }
-        let mut jobs = jobs::list(self.platform, &self.hostdir, &self.cfg.or("A64_JOBS", "std"), !fm_mac.is_empty(), matches!(hid, crate::applesim::Hid::Apple(_)));
+        let mut jobs = jobs::list(self.platform, &self.hostdir, &self.cfg.or("A64_JOBS", "std"), !fm_mac.is_empty(), !matches!(hid, crate::applesim::Hid::None(_)));
         let f = jobs::features(dev);
         if !f.changed.is_empty() {
             info!("features changed from the defaults: {}", f.changed.join(" "));

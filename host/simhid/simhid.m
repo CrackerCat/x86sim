@@ -1,1451 +1,773 @@
-// x86Sim: stand-in for CoreSimulator's SimulatorHID.framework (arm64 simulator builds), loaded by backboardd.
-// The fallback: a phone runs Apple's own SimulatorHID (from the user's Xcode.xip, with host/indigohid as its host side)
-// when it is set up (core applesim.rs), and this one otherwise, so a phone has input without anything from Xcode
-// (core applesim::hid, X86SIM_HID=auto|apple|own). Both speak the same simhid.sock protocol.
-// Built on Linux for each platform: build/mac-build-arm64-shims.sh simhid.
-//
-// How the runtime uses it (SimulatorClient.framework, IndigoHIDSystemSpawnLoopback(IOHIDEventSystemRef)):
-//   path = getenv("SIMULATOR_HID_SYSTEM_MANAGER"); bundle = [NSBundle bundleWithPath:path];
-//   cls = [bundle principalClass]  (Info.plist NSPrincipalClass "SimHIDSystem"), must conform to the protocol
-//   SimulatorClientHIDSystemManager; manager = [[cls alloc] initUsingHIDService:<backboardd's IOHIDEventSystemRef>
-//   error:&err] and is kept forever.
-// Apple's SimHIDSystem receives "Indigo" HID messages from Simulator.app over a mach port and dispatches them
-// through virtual HID services it adds to that event system (_IOHIDServiceCreateVirtual + _IOHIDEventSystemAddService
-// + _IOHIDServiceDispatchEvent). We do the same with a built-in touchscreen, the main-screen buttons and a keyboard,
-// fed by a Unix socket (simview / cli/libexec/simtouch.py on Linux) instead of Indigo messages.
-//
-// Socket: $SIMHID_SOCKET (default <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/simhid.sock), stream, any number of
-// clients, one text command per line (a path too long for sun_path: a symlink to a short one, see listen_thread).
-// The commands are in docs/protocols/SIMHID.md; handle_line parses them.
+// x86Sim's own SimulatorHID.framework: a drop-in for Apple's (CoreSimulator's, from the user's Xcode.xip), used when
+// Apple's parts are not set up (core applesim::hid, X86SIM_HID=auto|apple|own|0), so a phone has input without anything
+// from Xcode. It works at Apple's boundaries, written from what Apple's does there (docs/protocols/SIMHID.md):
+//   - backboardd loads it from SIMULATOR_HID_SYSTEM_MANAGER (SimulatorClient's IndigoHIDSystemSpawnLoopback): the
+//     principal class SimHIDSystem, -initUsingHIDService:<backboardd's IOHIDEventSystemRef> error:, kept forever;
+//   - it adds Apple's virtual HID services per platform to that event system (identifiers, properties, targets);
+//   - it registers a receive port at IndigoHIDRegistrationPort, where host/indigohid (job com.x86sim.indigohid) waits
+//     as SimulatorKit does on a Mac, and turns each Indigo message it gets into the IOHIDEvents Apple's makes of it,
+//     dispatched through the service of the message's target.
+// So the host path is the same with either SimulatorHID: host/indigohid reads simhid.sock and sends Indigo messages
+// (indigo.h, byte for byte SimulatorKit's), and does what the Mac does outside SimulatorHID. tests/simhid feeds both
+// frameworks the same messages (tests/indigo's goldens, SimulatorKit's own) offline and compares what reaches IOKit.
+// On an iPhone Duo it also adds the hinge services (host/indigohid/hinge.h), as X86SimHinge does beside Apple's.
+// Built on Linux for each platform: build/mac-build-arm64-shims.sh simhid (the platform is the build's: tvOS and watchOS
+// have their own service sets, as Apple's per-platform binaries; iOS and visionOS share one).
 #import <Foundation/Foundation.h>
-#import <objc/message.h>
-#include <mach-o/dyld.h>
 #import <objc/runtime.h>
-typedef int IOReturn;
-typedef uint32_t IOOptionBits;
-#include <dispatch/dispatch.h>
+#import <objc/message.h>
+#include <TargetConditionals.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <pthread.h>
-#include <unistd.h>
-#include <fcntl.h>
+#include <dlfcn.h>
+#include <notify.h>
+#include <stdatomic.h>
+#include <math.h>
 #include <pwd.h>
-#include <stdio.h>
 #include <time.h>
+#include "hinge.h"   // host/indigohid/hinge.h
+
+#if TARGET_OS_TV
+#define P_TV 1
+#elif TARGET_OS_WATCH
+#define P_WATCH 1
+#endif
 
 typedef struct __IOHIDEvent* IOHIDEventRef;
 typedef struct __IOHIDService* IOHIDServiceRef;
-typedef struct __IOHIDEventSystem* IOHIDEventSystemRef_;
-typedef double IOHIDFloat;
+typedef struct __IOHIDEventSystemClient* IOHIDEventSystemClientRef;
+typedef void* IOHIDEventSystemRef_;
 
-// IOKit private (IOHIDFamily: IOHIDServicePrivate.h / IOHIDEventSystemPrivate.h). The callback table layout was read
-// from the runtime's IOKit (__IOHIDServiceCreateVirtualNoInit copies 0x58 bytes when version == 2; the service calls
-// +0x8 open, +0x10 close, +0x18 copyProperty, +0x20 setProperty, +0x28 setEventCallback, +0x30/+0x38 schedule/
-// unschedule, +0x40 copyEvent, +0x48 setOutputEvent, +0x50 copyMatchingEvent).
-typedef struct {
-	uint64_t version;
-	Boolean (*open)(void* target, void* refcon, IOOptionBits options);
-	void (*close)(void* target, void* refcon, IOOptionBits options);
-	CFTypeRef (*copyProperty)(void* target, void* refcon, CFStringRef key);
-	Boolean (*setProperty)(void* target, void* refcon, CFStringRef key, CFTypeRef value);
-	void (*setEventCallback)(void* target, void* refcon, void* callback, void* cbTarget, void* cbRefcon);
-	void (*schedule)(void* target, void* refcon, dispatch_queue_t queue);
-	void (*unschedule)(void* target, void* refcon, dispatch_queue_t queue);
-	IOHIDEventRef (*copyEvent)(void* target, void* refcon, uint32_t type, IOHIDEventRef matching, IOOptionBits options);
-	IOReturn (*setOutputEvent)(void* target, void* refcon, IOHIDEventRef event);
-	IOHIDEventRef (*copyMatchingEvent)(void* target, void* refcon, CFDictionaryRef matching);
-} VirtualCallbacks;
-extern IOHIDServiceRef _IOHIDServiceCreateVirtual(CFAllocatorRef, uint64_t serviceID, const VirtualCallbacks*, void* target, void* refcon);
-extern void _IOHIDEventSystemAddService(IOHIDEventSystemRef_, IOHIDServiceRef);
-extern void _IOHIDServiceDispatchEvent(IOHIDServiceRef, IOHIDEventRef);
-extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(CFAllocatorRef, uint64_t ts, uint32_t transducerType, uint32_t index,
-	uint32_t identity, uint32_t eventMask, uint32_t buttonMask, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z,
-	IOHIDFloat tipPressure, IOHIDFloat barrelPressure, Boolean range, Boolean touch, IOOptionBits options);
+// IOKit (IOHIDFamily's event constructors, as Apple's SimulatorHID calls them: the argument registers match)
+extern IOHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef, uint64_t ts, uint32_t page, uint32_t usage, uint32_t down, uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(CFAllocatorRef, uint64_t ts, uint32_t index, uint32_t identity,
-	uint32_t eventMask, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z, IOHIDFloat tipPressure, IOHIDFloat twist,
-	Boolean range, Boolean touch, IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef, uint64_t ts, uint32_t usagePage, uint32_t usage,
-	Boolean down, IOOptionBits flags);
-extern void IOHIDEventAppendEvent(IOHIDEventRef, IOHIDEventRef, IOOptionBits);
-extern void IOHIDEventSetIntegerValue(IOHIDEventRef, uint32_t field, CFIndex value);
-// Models 2: kIOHIDEventTypeHingeAngle (44): fields 1 AngleDegrees, 2 MechanicalAngleDegrees, 3 velocity (deg/s),
-// 4 state (0 unknown, 1 closed, 2 open)
-extern IOHIDEventRef IOHIDEventCreateHingeAngleEvent(CFAllocatorRef, uint64_t ts, IOOptionBits, double angle, double mechanical, double velocity);
-#define kIOHIDEventTypeHingeAngle 44
-#define kFieldHingeState ((44 << 16) | 4)
-// CoreMotion's CLAngleNotifier drops a hinge event whose phase is 0 ("copied event is invalid")
-extern void IOHIDEventSetPhase(IOHIDEventRef, uint16_t phase);
-// Platforms 1: the Digital Crown's events (Apple's watchOS SimulatorHID decodes the host's crown messages into these)
-extern IOHIDEventRef IOHIDEventCreateScrollEvent(CFAllocatorRef, uint64_t ts, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z,
-	IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef, uint64_t ts, uint32_t page, uint32_t usage, uint32_t version,
-	const uint8_t* data, CFIndex length, IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateButtonEvent(CFAllocatorRef, uint64_t ts, uint32_t buttonMask, IOHIDFloat pressure, IOOptionBits options);
-extern CFDataRef IOCFSerialize(CFTypeRef object, CFOptionFlags options);
-// Inputs 2: Apple's SimulatorHID turns the host's game controller state (IndigoHIDMessageForGameControllerEvent: 16 doubles
-// 0..1 / -1..1) into this, IOFixed (16.16) values in this order, controller type 1 (extended gamepad)
+	uint32_t mask, double x, double y, double z, double tipPressure, double twist, uint32_t range, uint32_t touch, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateScrollEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateRotationEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateScaleEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateTranslationEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateVelocityEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateRelativePointerEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z,
+	uint32_t buttons, uint32_t oldButtons, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateMouseEvent(CFAllocatorRef, uint64_t ts, double x, double y, double z, uint32_t buttons, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateDockSwipeEvent(CFAllocatorRef, uint64_t ts, uint32_t mask, uint32_t motion,
+	double progress, double x, double y, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateForceEvent(CFAllocatorRef, uint64_t ts, uint32_t behavior, double progress, uint32_t stage,
+	double stagePressure, uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateGameControllerEvent(CFAllocatorRef, uint64_t ts, uint32_t type, int32_t up, int32_t down,
 	int32_t left, int32_t right, int32_t x, int32_t y, int32_t a, int32_t b, int32_t lx, int32_t ly, int32_t rx, int32_t ry,
-	int32_t l1, int32_t l2, int32_t r1, int32_t r2, IOOptionBits options);
-#include <notify.h>
-#include <dlfcn.h>
-#include <math.h>
+	int32_t l1, int32_t l2, int32_t r1, int32_t r2, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateQuaternionOrientationEvent(CFAllocatorRef, uint64_t ts, double w, double x, double y,
+	double z, uint32_t options);
+extern void IOHIDEventSetFloatValue(IOHIDEventRef, uint32_t field, double value);
+extern void IOHIDEventSetEventFlags(IOHIDEventRef, uint32_t flags);
+extern uint32_t IOHIDEventGetEventFlags(IOHIDEventRef);
+extern uint32_t IOHIDEventGetType(IOHIDEventRef);
+extern void IOHIDEventSetScrollMomentum(IOHIDEventRef, uint8_t momentum);
+extern void _IOHIDEventSystemRemoveService(IOHIDEventSystemRef_, IOHIDServiceRef);
+extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef);
+extern void IOHIDEventSystemClientDispatchEvent(IOHIDEventSystemClientRef, IOHIDEventRef);
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t, const char*, mach_port_t*);
+// marked unavailable in the tvOS / watchOS SDKs' headers; libSystem has them
+extern mach_msg_return_t sh_mach_msg(mach_msg_header_t*, mach_msg_option_t, mach_msg_size_t, mach_msg_size_t, mach_port_name_t,
+	mach_msg_timeout_t, mach_port_name_t) __asm__("_mach_msg");
+extern void sh_mach_msg_destroy(mach_msg_header_t*) __asm__("_mach_msg_destroy");
 
-#define kDigitizerTransducerHand 3
-#define kDigitizerRange 0x1
-#define kDigitizerTouch 0x2
-#define kDigitizerPosition 0x4
-#define kDigitizerIdentity 0x20
-#define kFieldDigitizerIsDisplayIntegrated ((11 << 16) | 25)
-// x86Sim: how Apple's Simulator marks edge touches (SimulatorKit IndigoHIDMessageForMouseNSEvent, Xcode 27.1): the
-// IndigoHIDEdge (0 none, 1 top, 2 left, 3 bottom, 4 right) picks the digitizer event mask from a table, 0x40000 |
-// {0, 0x02000000, 0x08000000, 0x01000000, 0x04000000} (the swipe direction away from that edge: top = swipe down,
-// bottom = swipe up ...), and SimulatorHID passes that mask to IOHIDEventCreateDigitizerFingerEvent on every phase.
-// SpringBoard's system gestures (home indicator, Control/Notification Center) only claim touches carrying these bits.
-// A touch from no edge carries none of them: Apple's iOS 27.2 simulator delivers a mid-screen press with event mask
-// Range|Touch only (the app's UIEvent _hidEvent, checks/P16_Touch.swift). SwipeLocked (0x40000) on it made UIKit's
-// UITouch _edgeType 4, so a navigation controller's edge-swipe pan never failed on a still finger and blocked the
-// long press behind it: a long press in the Files browser (or any pushed collection view) ended as a tap.
-static const uint32_t edge_mask[5] = { 0, 0x02040000, 0x08040000, 0x01040000, 0x04040000 };
-static int touch_edge;
-
-// x86Sim arm64: also mirror to a host-visible log file. stderr under the JIT can be late or
-// interleaved with backboardd's own logging; a dedicated file lets us see whether the socket
-// thread actually runs handle_line / dispatch.
+// ---- log: <data>/var/log/x86sim-simhid.log and backboardd's stderr
 static FILE* g_logf;
 static void slog(const char* fmt, ...) {
 	va_list ap; va_start(ap, fmt);
 	fprintf(stderr, "simhid: "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
+	va_end(ap);
 	if (!g_logf) {
 		const char* p = getenv("SIMHID_LOG");
 		char def[1100];
 		const char* data = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
-		if ((!p || !*p) && data && *data) {  // the phone's log, beside host/indigohid's
-			snprintf(def, sizeof def, "%s/var/log/x86sim-simhid.log", data);
-			p = def;
-		}
-		if (!p || !*p) {  // Linux user's scratch, seen through Darling's SystemRoot (same user name)
-			struct passwd* pw = getpwuid(getuid());
-			snprintf(def, sizeof def, "/Volumes/SystemRoot/home/%s/scratch/x86sim/simhid.log", pw ? pw->pw_name : "");
-			p = def;
-		}
-		g_logf = fopen(p, "a");
+		if ((!p || !*p) && data && *data) { snprintf(def, sizeof def, "%s/var/log/x86sim-simhid.log", data); p = def; }
+		if (p && *p) g_logf = fopen(p, "a");
 		if (g_logf) setvbuf(g_logf, NULL, _IOLBF, 0);
 	}
 	if (g_logf) {
-		// wall-clock ns (same clock as the frame ring's slot t_ns) so touches line up with frames (simrecord.py)
 		struct timespec ts;
 		clock_gettime(CLOCK_REALTIME, &ts);
 		fprintf(g_logf, "%llu simhid: ", (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec);
-		va_list ap2; va_start(ap2, fmt);
-		vfprintf(g_logf, fmt, ap2);
-		va_end(ap2);
+		va_start(ap, fmt);
+		vfprintf(g_logf, fmt, ap);
+		va_end(ap);
 		fprintf(g_logf, "\n");
-		fflush(g_logf);
 	}
-	va_end(ap);
 }
 
-typedef struct {
-	const char* name;
-	uint64_t id;
-	CFDictionaryRef props;
+// ---- virtual services (Apple's SimHIDVirtualService with a SimHIDVirtualServicePropertyProvider): a property table that
+// copyProperty answers from and setProperty writes to; no other callbacks (Apple's provider has none)
+typedef struct VService {
+	NSString* ident;
+	NSMutableDictionary* props;
+	pthread_mutex_t mu;
 	IOHIDServiceRef service;
-	dispatch_queue_t queue;
+	bool connected;
+	bool upstream;   // Apple TV remote motion: properties it does not have go to com.apple.iphonesimulator.upstream (none here)
 } VService;
 
-static VService touch_svc, buttons_svc, keyboard_svc;
-// Models 2: a device with two integrated displays (capabilities) gets a touchscreen per extra display and a hinge
-static VService inner_touch_svc, hinge_svc, avp_svc;
-static uint32_t inner_display_id;
-static VService* cur_touch = &touch_svc;   // the touchscreen of the command being handled (@<screenID> prefix)
-// Platforms 1: an Apple Watch's Digital Crown, as Apple's watchOS SimulatorHID registers it
-// ("com.apple.SimulatorHID.MainScreenDigitalCrownService": Apple vendor usage page 0xff0b, usage 1, built in)
-static VService crown_svc;
-// tvOS: the simulator's virtual game controller. Apple's tvOS SimulatorHID (SimHIDVirtualServiceManager) adds
-// "com.apple.SimulatorHID.GamePadService" at start, connected, with exactly these properties (no Transport / VendorID):
-// gamecontrollerd matches GenericDesktop / GamePad and lists it as an MFi "Gamepad" (extended gamepad, 23 buttons,
-// 6 axes, 3 dpads), so GCController.controllers() has 1 controller in Apple's tvOS simulator with no input sent.
-static VService gamepad_svc;
-// Platforms 2: visionOS's pointer. RealitySimulation's RSPointerInputProvider takes mouse events (GenericDesktop /
-// Mouse) from a trackpad, Universal Control or a service whose Transport is "Virtual-AssistiveTouch", and turns them
-// into the system pointer (hover, and a click is a tap where it points). The simulator's touchscreen is not an input
-// on visionOS. Commands: pointer move <dx> <dy> | pointer button down|up | pointer click
-static VService pointer_svc;
-static uint32_t pointer_buttons;
-// Inputs 2: the rest of Apple's virtual services (read with a probe of IOHIDEventSystemClientCopyServices in Xcode 27's
-// simulators, 2026-11-15; SimHIDVirtualServiceManager): the Apple TV's Siri Remote (buttons, touch surface, motion: Apple's
-// Bluetooth vendor 76, product 614, one PhysicalDeviceUniqueID; button presses are "source:externalAccessory" to
-// backboardd), the proximity sensor (iPhone, Vision Pro; never driven), the Vision Pro's Digital Crown (a Dial).
-static VService remote_digitizer_svc, remote_motion_svc, proximity_svc, dial_svc;
-static int platform;   // 0 iOS / iPadOS, 1 tvOS, 2 watchOS, 3 visionOS (SIMULATOR_MODEL_IDENTIFIER)
-enum { P_IOS, P_TV, P_WATCH, P_XR };
-// Platforms 2: visionOS's natural input as Xcode's simulator sends it (VisionDeviceKitExtension
-// IndigoHIDMessageForPalomaCollection -> SimulatorHID __IOHIDEventFromIndigoHIDData): a vendor-defined "collection"
-// (page 0xff00, usage 0x6f, version 0xd) with a child per hand (usage 0x70; payload {pinching, chirality 2 left /
-// 1 right, touching}; a translation and a quaternion orientation) and a gaze child (usage 0x71; origin as a translation,
-// direction as a rotation event). RealitySimulation's RSVirtualHMDInput turns it into the eyes' pose and the hands.
-static VService paloma_svc;
-static void dispatch_event(VService* s, IOHIDEventRef e);
-extern IOHIDEventRef IOHIDEventCreateTranslationEvent(CFAllocatorRef, uint64_t ts, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z, IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateRotationEvent(CFAllocatorRef, uint64_t ts, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z, IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateQuaternionOrientationEvent(CFAllocatorRef, uint64_t ts, IOHIDFloat w, IOHIDFloat x, IOHIDFloat y,
-	IOHIDFloat z, IOOptionBits options);
-extern void IOHIDEventAppendEvent(IOHIDEventRef, IOHIDEventRef, IOOptionBits);
-extern void IOHIDEventSetPhase(IOHIDEventRef, uint16_t);
-static IOHIDEventRef paloma_hand(uint64_t ts, int left, int pinch, int touch, uint16_t phase, const float t[3], const float q[4]) {
-	uint8_t data[3] = { (uint8_t)(pinch != 0), (uint8_t)(left ? 2 : 1), (uint8_t)(touch != 0) };
-	IOHIDEventRef h = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x70, 0xd, data, 3, 2);
-	IOHIDEventSetPhase(h, phase);
-	IOHIDEventRef tr = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, t[0], t[1], t[2], 0);
-	IOHIDEventRef qo = IOHIDEventCreateQuaternionOrientationEvent(kCFAllocatorDefault, ts, q[3], q[0], q[1], q[2], 0);
-	IOHIDEventAppendEvent(h, tr, 0); IOHIDEventAppendEvent(h, qo, 0);
-	CFRelease(tr); CFRelease(qo);
-	return h;
+// Apple's virtual-service callback table: open, close, copyProperty, setProperty, setEventCallback, schedule,
+// unschedule, copyEvent, setOutputEvent (no version field); only the ones its delegate has are set
+typedef struct {
+	void* open; void* close;
+	CFTypeRef (*copyProperty)(void* target, void* refcon, CFStringRef key);
+	Boolean (*setProperty)(void* target, void* refcon, CFStringRef key, CFTypeRef value);
+	void* setEventCallback; void* schedule; void* unschedule; void* copyEvent; void* setOutputEvent;
+} Callbacks;
+static CFTypeRef v_copyProperty(void* target, void* refcon, CFStringRef key) {
+	VService* s = refcon;
+	if (!s || !key) return NULL;
+	pthread_mutex_lock(&s->mu);
+	id v = [s->props[(NSString*)key] retain];
+	pthread_mutex_unlock(&s->mu);
+	return (CFTypeRef)v;
 }
-// hands: 0 none (a gaze-only "selection"), else both hands with these pinch states
-static void paloma_send(const float o[3], const float d[3], int hands, int pinchL, int pinchR, uint16_t phaseL, uint16_t phaseR) {
-	uint64_t ts = mach_absolute_time();
-	IOHIDEventRef top = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x6f, 0xd, NULL, 0, 2);
-	IOHIDEventSetPhase(top, 2);
-	if (hands) {
-		static const float tl[3] = { -0.15f, -0.35f, -0.35f }, tr[3] = { 0.15f, -0.35f, -0.35f }, qi[4] = { 0, 0, 0, 1 };
-		IOHIDEventRef l = paloma_hand(ts, 1, pinchL, 0, phaseL, tl, qi), r = paloma_hand(ts, 0, pinchR, 0, phaseR, tr, qi);
-		IOHIDEventAppendEvent(top, l, 0); IOHIDEventAppendEvent(top, r, 0);
-		CFRelease(l); CFRelease(r);
-	}
-	IOHIDEventRef g = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x71, 0xd, NULL, 0, 2);
-	IOHIDEventRef go = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, o[0], o[1], o[2], 1);
-	IOHIDEventRef gd = IOHIDEventCreateRotationEvent(kCFAllocatorDefault, ts, d[0], d[1], d[2], 1);
-	IOHIDEventAppendEvent(g, go, 0); IOHIDEventAppendEvent(g, gd, 0);
-	CFRelease(go); CFRelease(gd);
-	IOHIDEventAppendEvent(top, g, 0);
-	CFRelease(g);
-	dispatch_event(&paloma_svc, top);
+static Boolean v_setProperty(void* target, void* refcon, CFStringRef key, CFTypeRef value) {
+	VService* s = refcon;
+	if (!s || !key || !value) return false;
+	if (s->upstream) return false;   // Apple's forwards these to SimulatorUpstream; without it: not set
+	pthread_mutex_lock(&s->mu);
+	s->props[(NSString*)key] = (id)value;
+	pthread_mutex_unlock(&s->mu);
+	return true;
 }
-// The display's projection (RealitySimulation's -[RSFrameDescription getProjectionMatrix:forEye:], eye 2: the view the
-// simulator shows), captured from each frame, turns a point on the display into a gaze direction in head space.
-static float proj[16];
-static volatile int have_proj;
-static IMP hmd_update_orig;
-static void hmd_update(id self, SEL sel, id headset, id desc) {
-	if (desc) {
-		float m[16];
-		((void (*)(id, SEL, void*, long long)) objc_msgSend)(desc, sel_registerName("getProjectionMatrix:forEye:"), m, 2);
-		if (m[0] != 0 && m[5] != 0) { memcpy(proj, m, sizeof m); have_proj = 1; }
-	}
-	((void (*)(id, SEL, id, id)) hmd_update_orig)(self, sel, headset, desc);
-}
-static void hmd_hook(const struct mach_header* mh, intptr_t slide) {
-	(void) mh; (void) slide;
-	static int done;
-	Class c = done ? Nil : objc_getClass("RSVirtualHMDInput");
-	Method m = c ? class_getInstanceMethod(c, sel_registerName("headsetDidUpdate:withFrameDescription:")) : NULL;
-	if (!m) return;
-	done = 1;
-	hmd_update_orig = method_setImplementation(m, (IMP) hmd_update);
-	slog("hooked RSVirtualHMDInput headsetDidUpdate: (gaze from display points)");
-}
-// x, y normalized on the display (0..1, origin top left) -> head-space direction
-static void display_dir(double x, double y, float d[3]) {
-	double nx = 2 * x - 1, ny = 1 - 2 * y;
-	if (have_proj) {
-		d[0] = (float)((nx + proj[8]) / proj[0]);
-		d[1] = (float)((ny + proj[9]) / proj[5]);
-	} else {   // measured once: about 67 by 45 degrees
-		d[0] = (float)(nx * 0.667); d[1] = (float)(ny * 0.41);
-	}
-	d[2] = -1;
-}
-// the right hand pinching (or just released) at its rest position moved by (dx, dy) metres
-static void paloma_send_hand(const float o[3], const float d[3], int pinch, float dx, float dy) {
-	uint64_t ts = mach_absolute_time();
-	IOHIDEventRef top = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x6f, 0xd, NULL, 0, 2);
-	IOHIDEventSetPhase(top, 2);
-	static const float tl[3] = { -0.15f, -0.35f, -0.35f }, qi[4] = { 0, 0, 0, 1 };
-	float tr[3] = { 0.15f + dx, -0.35f + dy, -0.35f };
-	IOHIDEventRef l = paloma_hand(ts, 1, 0, 0, 0, tl, qi), r = paloma_hand(ts, 0, pinch, 0, 0, tr, qi);
-	IOHIDEventAppendEvent(top, l, 0); IOHIDEventAppendEvent(top, r, 0);
-	CFRelease(l); CFRelease(r);
-	IOHIDEventRef g = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x71, 0xd, NULL, 0, 2);
-	IOHIDEventRef go = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, o[0], o[1], o[2], 1);
-	IOHIDEventRef gd = IOHIDEventCreateRotationEvent(kCFAllocatorDefault, ts, d[0], d[1], d[2], 1);
-	IOHIDEventAppendEvent(g, go, 0); IOHIDEventAppendEvent(g, gd, 0);
-	CFRelease(go); CFRelease(gd);
-	IOHIDEventAppendEvent(top, g, 0);
-	CFRelease(g);
-	dispatch_event(&paloma_svc, top);
-}
-extern IOHIDEventRef IOHIDEventCreateRelativePointerEvent(CFAllocatorRef, uint64_t ts, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z,
-	uint32_t buttonMask, uint32_t oldButtonMask, IOOptionBits options);
+static const Callbacks callbacks = { NULL, NULL, v_copyProperty, v_setProperty, NULL, NULL, NULL, NULL, NULL };
 
-static double hinge_deg, hinge_vel;
-static uint16_t hinge_phase = 2;
-// Models 2: CoreMotion's device state (the magic pose SpringBoard's SBFDevicePoseProvider combines with the angle:
-// "hinge .unknown" without it, and no display swap). On a device it is the SPU's {0xff0c, 0x22} report; the simulator
-// build of CMDeviceStateManager also observes the distributed notification CMDeviceStateEventSendNotification with
-// NSNumber properties A, A0, A1 (device orientation and that of each half, 0..6), B (hinge state, 0..5), C (tabletop
-// pose, 0..11), D (stable orientation state, 0..4); -[CMMagicPoseManager createMagicPoseEventFromDeviceStateEvent:]
-// copies them 1:1 into a CMMagicPoseEvent. Hinge state from the strings: 1 Closed, 2 PartiallyOpen, 3 OpenFlat.
-// the angle for the launcher (which screen to show): <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/hinge, degrees
-static int cur_orientation(void);
-static void write_hinge_file(double deg) {
-	const char* d = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
-	if (!d) return;
-	char p[1100], t[1110];
-	snprintf(p, sizeof p, "%s/hinge", d);
-	snprintf(t, sizeof t, "%s.tmp", p);
-	FILE* f = fopen(t, "w");
-	if (!f) return;
-	fprintf(f, "%.1f\n", deg);
-	fclose(f);
-	rename(t, p);
+static IOHIDEventSystemRef_ hid_system;
+// registry IDs: one counter from Apple's base, in creation order (as Apple's)
+static _Atomic uint64_t next_service_id = 0x0acefade00000000ull;
+
+static VService* service_new(NSString* ident, NSDictionary* props, const Callbacks* cb) {
+	VService* s = calloc(1, sizeof *s);
+	s->ident = [ident copy];
+	s->props = [props mutableCopy];
+	pthread_mutex_init(&s->mu, NULL);
+	s->service = _IOHIDServiceCreateVirtual(kCFAllocatorDefault, atomic_fetch_add(&next_service_id, 1), cb ? cb : &callbacks, NULL, s);
+	if (!s->service) slog("Unable to create virtual service for %s", [ident UTF8String]);
+	return s;
 }
-static void post_device_state(double deg) {
-	write_hinge_file(deg);
-	long hs = deg <= 5 ? 1 : deg >= 170 ? 3 : 2;
-	Class c = NSClassFromString(@"NSDistributedNotificationCenter");
-	id center = c ? ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("defaultCenter")) : nil;
-	if (!center) { slog("hinge: no NSDistributedNotificationCenter"); return; }
-	int o = cur_orientation();
-	if (o < 1 || o > 6) o = 1;
-	NSDictionary* info = @{ @"CMDeviceStateEventPropertyAKey": @(o), @"CMDeviceStateEventPropertyA0Key": @(o),
-		@"CMDeviceStateEventPropertyA1Key": @(o), @"CMDeviceStateEventPropertyBKey": @((float)deg),
-		@"CMDeviceStateEventPropertyCKey": @0, @"CMDeviceStateEventPropertyDKey": @2 };
-	((void (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(center, sel_registerName("postNotificationName:object:userInfo:deliverImmediately:"),
-		@"CMDeviceStateEventSendNotification", nil, info, YES);
-	slog("hinge: device state B=%ld posted", hs);
+static void service_connect(VService* s) {
+	if (!s || !s->service || s->connected) return;
+	_IOHIDEventSystemAddService(hid_system, s->service);
+	s->connected = true;
+	slog("Connecting service: %s", [s->ident UTF8String]);
 }
-static IOHIDEventRef hinge_event(void) {
-	IOHIDEventRef e = IOHIDEventCreateHingeAngleEvent(kCFAllocatorDefault, mach_absolute_time(), 0, hinge_deg, hinge_deg, hinge_vel);
-	if (e) {
-		IOHIDEventSetIntegerValue(e, kFieldHingeState, hinge_deg <= 5 ? 1 : 2);
-		IOHIDEventSetPhase(e, hinge_phase);
-		// CLAngleNotifier takes CMAngle.progress (the fold progress SpringBoard's pose uses, "fold:") from a vendor child
-		// {0xff0c, 0x80} of 21 bytes: u64 gesture-began and u64 message-sent continuous timestamps, float progress,
-		// flags (bit 0: wake event); without it progress is 0 and the pose stays fully closed
-		struct __attribute__((packed)) { uint64_t began, sent; float progress; uint8_t flags; } d = {
-			mach_continuous_time(), mach_continuous_time(), (float)(hinge_deg / 180.0), 0 };
-		IOHIDEventRef c = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, mach_absolute_time(), 0xff0c, 0x80, 0,
-			(const uint8_t*)&d, sizeof(d), 0);
-		if (c) { IOHIDEventAppendEvent(e, c, 0); CFRelease(c); }
+static void service_disconnect(VService* s) {
+	if (!s || !s->service || !s->connected) return;
+	_IOHIDEventSystemRemoveService(hid_system, s->service);
+	s->connected = false;
+	slog("Disconnecting service: %s", [s->ident UTF8String]);
+}
+// a removed service lives on 10 s more, as Apple's (IOKit may still be handing it an event)
+static void service_release_later(VService* s) {
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		if (s->service) CFRelease(s->service);
+		[s->ident release]; [s->props release];
+		pthread_mutex_destroy(&s->mu);
+		free(s);
+	});
+}
+
+// ---- the manager (Apple's SimHIDVirtualServiceManager): the services by Indigo target, under mgr_mu
+static pthread_mutex_t mgr_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary* all_services;   // NSNumber(target) -> NSValue(VService*)
+static NSMutableDictionary* dynamic_services;   // NSNumber(id) -> {type, properties}: the host's, kept for a restart
+static VService *gamepad_svc __attribute__((unused)), *buttons_svc, *keyboard_svc, *builtin_digitizer;
+static bool dtuhidd_active, got_keyboard, got_digitizer, got_buttons;
+
+static VService* service_for(uint32_t target) {
+	return (VService*)[all_services[@(target)] pointerValue];
+}
+static void map_target(uint32_t target, VService* s) {
+	if (s) all_services[@(target)] = [NSValue valueWithPointer:s];
+	else [all_services removeObjectForKey:@(target)];
+}
+
+static NSDictionary* pairs_props(NSArray* pairs, int page, int usage, NSDictionary* extra) {
+	NSMutableArray* p = [NSMutableArray array];
+	for (NSArray* u in pairs) [p addObject:@{ @"DeviceUsagePage": u[0], @"DeviceUsage": u[1] }];
+	NSMutableDictionary* d = [NSMutableDictionary dictionaryWithDictionary:@{ @"DeviceUsagePairs": p,
+		@"PrimaryUsagePage": @(page), @"PrimaryUsage": @(usage) }];
+	if (extra) [d addEntriesFromDictionary:extra];
+	return d;
+}
+static VService* add_fixed(NSString* name, NSDictionary* props, const uint32_t* targets, int n) {
+	VService* s = service_new([@"com.apple.SimulatorHID." stringByAppendingString:name], props, NULL);
+	for (int i = 0; i < n; i++) map_target(targets[i], s);
+	service_connect(s);
+	return s;
+}
+
+// the host's dynamic services ($HOME/var/run/SimHIDDynamicServices.plist, this boot's: SIMULATOR_BOOT_TIME), so a
+// restarted backboardd has the touchscreens, mouse and trackpad the host made, as Apple's
+static NSString* dynamic_path(void) {
+	NSString* home = [NSProcessInfo processInfo].environment[@"HOME"];
+	return home ? [home stringByAppendingPathComponent:@"/var/run/SimHIDDynamicServices.plist"] : nil;
+}
+static void save_dynamic(void) {
+	NSString* gen = [NSProcessInfo processInfo].environment[@"SIMULATOR_BOOT_TIME"];
+	NSString* p = dynamic_path();
+	if (!gen || !p) return;
+	NSMutableDictionary* ds = [NSMutableDictionary dictionary];
+	for (NSNumber* k in dynamic_services) ds[[k stringValue]] = dynamic_services[k];
+	[@{ @"SIMULATOR_BOOT_TIME": gen, @"dynamicServices": ds } writeToFile:p atomically:YES];
+}
+static void created_dynamic(uint32_t id, unsigned type, NSDictionary* props) {
+	dynamic_services[@(id)] = @{ @"type": @(type), @"properties": props ?: @{} };
+	save_dynamic();
+}
+static void removed_dynamic(uint32_t id) {
+	[dynamic_services removeObjectForKey:@(id)];
+	save_dynamic();
+}
+
+// service operations (Indigo type 0x7fff0001), under mgr_mu
+static void create_digitizer(uint32_t target, NSString* uid, bool builtin) {
+	NSString* ident = [@"com.apple.SimulatorHID.ScreenTouchService." stringByAppendingString:uid];
+	VService* old = service_for(target);
+	if (old) {
+		if ([old->ident isEqualToString:ident]) return;
+		slog("touchscreen 0x%x: already %s", target, [old->ident UTF8String]);
 	}
+	NSMutableDictionary* p = [[pairs_props(@[ @[ @13, @4 ] ], 13, 4, @{ @"Built-In": @(builtin), @"DisplayIntegrated": @YES,
+		@"displayUUID": uid }) mutableCopy] autorelease];
+	if ([uid isEqualToString:@"PurpleMain"]) [p removeObjectForKey:@"displayUUID"];
+	VService* s = service_new(ident, p, NULL);
+	map_target(target, s);
+#if !P_TV
+	if (builtin) {
+		builtin_digitizer = s;
+		map_target(0x32, s);
+	}
+#endif
+	if (!builtin || !dtuhidd_active) service_connect(s);
+	created_dynamic(target, 3, @{ @"displayUID": uid, @"isBuiltIn": @(builtin) });
+}
+static void remove_service_at(uint32_t target) {
+	VService* s = service_for(target);
+	if (!s) return;
+	map_target(target, NULL);
+	if (s == builtin_digitizer) { builtin_digitizer = NULL; got_digitizer = false; }
+	service_disconnect(s);
+	service_release_later(s);
+	removed_dynamic(target);
+}
+static void create_pointer(uint32_t id, bool trackpad) {
+	NSString* ident = [NSString stringWithFormat:@"com.apple.SimulatorHID.TrackpadService.%u", id];
+	VService* old = service_for(id);
+	if (old && [old->ident isEqualToString:ident]) return;
+	NSDictionary* p = trackpad
+		? pairs_props(@[ @[ @13, @12 ], @[ @0xff00, @1 ], @[ @0xff00, @12 ], @[ @1, @1 ], @[ @1, @2 ], @[ @13, @5 ] ], 13, 12, @{ @"Built-In": @NO })
+		: pairs_props(@[ @[ @1, @1 ], @[ @1, @2 ] ], 1, 2, @{ @"Built-In": @NO });
+	VService* s = service_new(ident, p, NULL);
+	service_connect(s);
+	map_target(id, s);
+	created_dynamic(id, trackpad ? 2 : 1, @{});
+}
+// CarPlay (iOS): one catch-all service for a CarPlay display, its displayUUID the second CADisplay's (CarPlay's)
+static CFTypeRef carplay_copyProperty(void* target, void* refcon, CFStringRef key) {
+	if (key && CFEqual(key, CFSTR("displayUUID"))) {
+		Class ca = objc_getClass("CADisplay");
+		NSArray* ds = ca ? ((id (*)(id, SEL))objc_msgSend)(ca, sel_registerName("displays")) : nil;
+		id u = ds.count >= 2 ? ((id (*)(id, SEL))objc_msgSend)(ds[1], sel_registerName("uniqueId")) : nil;
+		return (CFTypeRef)[u retain];
+	}
+	return v_copyProperty(target, refcon, key);
+}
+static const Callbacks carplay_callbacks = { NULL, NULL, carplay_copyProperty, v_setProperty, NULL, NULL, NULL, NULL, NULL };
+static void create_carplay(uint32_t id, bool digitizer) {
+	if (service_for(id)) return;
+	NSMutableArray* pairs = [NSMutableArray arrayWithObjects:@[ @12, @1 ], @[ @1, @56 ], nil];
+	if (digitizer) [pairs insertObject:@[ @13, @4 ] atIndex:0];
+	VService* s = service_new(@"com.apple.SimulatorHID.CarPlayCatchAllService",
+		pairs_props(pairs, [pairs[0][0] intValue], [pairs[0][1] intValue], @{ @"Built-In": @NO }), &carplay_callbacks);
+	service_connect(s);
+	map_target(id, s);
+	created_dynamic(id, 4, @{ @"hasDigitizer": @(digitizer) });
+}
+
+static void load_dynamic(void) {
+	NSString* p = dynamic_path();
+	NSDictionary* d = p ? [NSDictionary dictionaryWithContentsOfFile:p] : nil;
+	NSString* gen = [NSProcessInfo processInfo].environment[@"SIMULATOR_BOOT_TIME"];
+	if (![d isKindOfClass:[NSDictionary class]] || !gen || ![d[@"SIMULATOR_BOOT_TIME"] isEqual:gen]) return;
+	NSDictionary* ds = d[@"dynamicServices"];
+	for (NSString* k in [ds isKindOfClass:[NSDictionary class]] ? ds : @{}) {
+		const uint32_t id = (uint32_t)[k longLongValue];
+		NSDictionary* e = ds[k];
+		NSDictionary* props = e[@"properties"];
+		switch ([e[@"type"] unsignedIntegerValue]) {
+		case 1: create_pointer(id, false); break;
+		case 2: create_pointer(id, true); break;
+		case 3: create_digitizer(id, props[@"displayUID"], [props[@"isBuiltIn"] boolValue]); break;
+		case 4: create_carplay(id, [props[@"hasDigitizer"] boolValue]); break;
+		default: slog("Unexpected dynamic service type: %s", [[e[@"type"] description] UTF8String]);
+		}
+		slog("restored the host's service 0x%x (%s)", id, [[e[@"type"] description] UTF8String]);
+	}
+}
+
+// Xcode's in-device dtuhidd (Device Hub's remote) synthesizes its own HID while com.apple.coredevice.dtuhidd.active is
+// set: the keyboard, the buttons and the built-in touchscreen are taken away then, unless the host sent them an event
+static void update_dtuhidd_services(void) {
+	VService* s[3] = { keyboard_svc, buttons_svc, builtin_digitizer };
+	bool got[3] = { got_keyboard, got_buttons, got_digitizer };
+	for (int i = 0; i < 3; i++) {
+		if (!s[i] || got[i]) continue;
+		if (dtuhidd_active) service_disconnect(s[i]); else service_connect(s[i]);
+	}
+}
+static void dtuhidd_changed(int token) {
+	uint64_t st = 0;
+	notify_get_state(token, &st);
+	pthread_mutex_lock(&mgr_mu);
+	if (dtuhidd_active != (st != 0)) {
+		dtuhidd_active = st != 0;
+		slog("dtuhidd state changed to %s", dtuhidd_active ? "active" : "inactive");
+		update_dtuhidd_services();
+	}
+	pthread_mutex_unlock(&mgr_mu);
+}
+
+// the device's Digital Crown on a Vision Pro (MobileGestalt's DeviceIsMuseCapable, as Apple's)
+static bool device_has_dial(void) {
+	void* mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+	bool (*valid)(CFStringRef) = mg ? dlsym(mg, "MGIsQuestionValid") : NULL;
+	bool (*answer)(CFStringRef) = mg ? dlsym(mg, "MGGetBoolAnswer") : NULL;
+	return valid && answer && valid(CFSTR("DeviceIsMuseCapable")) && answer(CFSTR("DeviceIsMuseCapable"));
+}
+
+static void manager_init(void) {
+	all_services = [NSMutableDictionary new];
+	dynamic_services = [NSMutableDictionary new];
+	NSDictionary* builtin = @{ @"Built-In": @YES };
+#if P_TV
+	// the Siri Remote: motion, buttons, touch surface, one PhysicalDeviceUniqueID (a new one each start, as Apple's)
+	NSString* remote = [[NSUUID UUID] UUIDString];
+	slog("Apple TV Remote PhysicalDeviceUniqueID = \"%s\"", [remote UTF8String]);
+	NSDictionary* rp = @{ @"VendorID": @76, @"ProductID": @614, @"PhysicalDeviceUniqueID": remote };
+	static const uint32_t motion_t[] = { 20, 23, 26, 29 }, rbuttons_t[] = { 21, 24, 27, 30 }, rdig_t[] = { 22, 25, 28, 31 };
+	VService* motion = add_fixed(@"AppleTVRemoteMotionLiteService", pairs_props(@[ @[ @0xff00, @0x10 ] ], 0xff00, 0x10, rp), motion_t, 4);
+	motion->upstream = true;
+	add_fixed(@"AppleTVRemoteButtonsService", pairs_props(@[ @[ @12, @1 ] ], 12, 1, rp), rbuttons_t, 4);
+	add_fixed(@"AppleTVRemoteDigitizerService", pairs_props(@[ @[ @13, @5 ], @[ @13, @12 ] ], 13, 5, rp), rdig_t, 4);
+#endif
+#if !P_WATCH
+	static const uint32_t pad_t[] = { 11, 12, 13, 14 };
+	slog("Gamepad PhysicalDeviceUniqueID = \"SimulatedGamepad\"");
+	gamepad_svc = add_fixed(@"GamePadService", pairs_props(@[ @[ @1, @5 ] ], 1, 5, @{ @"PhysicalDeviceUniqueID": @"SimulatedGamepad",
+		@"GameControllerType": @1, @"Product": @"Gamepad" }), pad_t, 4);
+#endif
+#if !P_TV
+	static const uint32_t buttons_t[] = { 51 };
+#if P_WATCH
+	buttons_svc = add_fixed(@"MainScreenButtonsService", pairs_props(@[ @[ @11, @1 ] ], 11, 1, @{ @"Authenticated": @YES, @"Built-In": @YES }), buttons_t, 1);
+	static const uint32_t crown_t[] = { 52 };
+	add_fixed(@"MainScreenDigitalCrownService", pairs_props(@[ @[ @0xff0b, @1 ] ], 0xff0b, 1, builtin), crown_t, 1);
+#else
+	buttons_svc = add_fixed(@"MainScreenButtonsService", pairs_props(@[ @[ @11, @1 ] ], 11, 1, @{ @"Authenticated": @YES,
+		@"Built-In": @YES, @"PressCountTrackingEnabled": @YES, @"PressCountUsagePairs": @[ @0xc0040 ] }), buttons_t, 1);
+#endif
+#endif
+	if (device_has_dial()) {
+		static const uint32_t dial_t[] = { 200 };
+		add_fixed(@"DigitalDialService", pairs_props(@[ @[ @1, @0x37 ] ], 1, 0x37, builtin), dial_t, 1);
+	}
+	static const uint32_t kb_t[] = { 100 };
+	keyboard_svc = add_fixed(@"ExternalKeyboardService", pairs_props(@[ @[ @1, @6 ] ], 1, 6, nil), kb_t, 1);
+#if !P_TV && !P_WATCH
+	static const uint32_t prox_t[] = { 60 };
+	add_fixed(@"ProximitySensorService", pairs_props(@[ @[ @0xff00, @8 ] ], 0xff00, 8, @{ @"Built-In": @YES, @"Placement": @1 }), prox_t, 1);
+#endif
+	static const uint32_t pose_t[] = { 300 }, sel_t[] = { 301 }, man_t[] = { 302 };
+	add_fixed(@"PalomaPoseService", pairs_props(@[ @[ @0xff00, @0x72 ] ], 0xff00, 0x72, builtin), pose_t, 1);
+	add_fixed(@"SelectionStreamService", pairs_props(@[ @[ @0xff00, @0x71 ] ], 0xff00, 0x71, builtin), sel_t, 1);
+	add_fixed(@"ManipulatorService", pairs_props(@[ @[ @0xff00, @0x6f ] ], 0xff00, 0x6f, builtin), man_t, 1);
+	load_dynamic();
+	int tok;
+	if (notify_register_dispatch("com.apple.coredevice.dtuhidd.active", &tok, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+			^(int t) { dtuhidd_changed(t); }) == NOTIFY_STATUS_OK)
+		dtuhidd_changed(tok);
+}
+
+// ---- Indigo payloads into IOHIDEvents (Apple's __IOHIDEventFromIndigoHIDData). A payload (IndigoHIDData, 0xa0 bytes,
+// packed): u32 type, u64 timestamp at +4 (ns when bit 0 of +0x91 is set: turned into mach ticks), u32 options at +0xc,
+// the event from +0x10, s8 parent index at +0x90.
+#define P32(o) (*(const uint32_t*)(p + (o)))
+#define PF64(o) ({ double v_; memcpy(&v_, p + (o), 8); v_; })
+#define PF32(o) ({ float v_; memcpy(&v_, p + (o), 4); (double)v_; })
+static double ns_to_ticks;
+static uint32_t keyboard_type;
+
+static void update_keyboard_type(uint32_t type) {
+	// a host keyboard type 0xcc..0xce (GraphicsServices' ANSI / ISO / JIS) sets the hardware keyboard attached with it
+	if (keyboard_type == type || type - 0xcc > 2) return;
+	keyboard_type = type;
+	static void (*gs)(Boolean, uint8_t, uint32_t);
+	if (!gs) gs = dlsym(RTLD_DEFAULT, "GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType");
+	if (!gs) {
+		void* h = dlopen("/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices", RTLD_NOW);
+		gs = h ? dlsym(h, "GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType") : NULL;
+	}
+	if (gs) gs(1, 0, type - 0xcc);
+}
+
+static int32_t fixed16(double v) {
+	if (isnan(v)) return INT32_MIN;
+	double f = v * 65536.0;
+	return f >= 2147483647.0 ? INT32_MAX : f <= -2147483648.0 ? INT32_MIN : (int32_t)f;
+}
+
+static IOHIDEventRef paloma_collection(const uint8_t* p, uint64_t ts) {
+	// visionOS look and pinch (VisionDeviceKitExtension's IndigoHIDMessageForPalomaCollection): a collection with a child
+	// per hand (u32 data length at +0x14 / +0x1b, data at +0x18 / +0x1f, u16 phase at +0x23 / +0x25, position floats at
+	// +0x47 / +0x67, quaternion x y z w at +0x57 / +0x77) unless +0x22 says no hands, and the gaze (origin at +0x27,
+	// direction at +0x37)
+	const uint32_t opt = P32(0xc);
+	IOHIDEventRef top = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x6f, 0xd, NULL, 0, 2);
+	IOHIDEventSetPhase(top, 2);
+	if (!p[0x22]) {
+		const struct { unsigned len, data, phase, pos, quat; uint32_t options; } h[2] = {
+			{ 0x14, 0x18, 0x23, 0x47, 0x57, 2 }, { 0x1b, 0x1f, 0x25, 0x67, 0x77, opt } };
+		IOHIDEventRef hand[2];
+		for (int i = 0; i < 2; i++) {
+			hand[i] = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x70, 0xd, p + h[i].data, P32(h[i].len), h[i].options);
+			uint16_t ph; memcpy(&ph, p + h[i].phase, 2);
+			IOHIDEventSetPhase(hand[i], ph);
+			IOHIDEventRef t = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, PF32(h[i].pos), PF32(h[i].pos + 4), PF32(h[i].pos + 8), opt);
+			IOHIDEventRef q = IOHIDEventCreateQuaternionOrientationEvent(kCFAllocatorDefault, ts, PF32(h[i].quat + 12), PF32(h[i].quat),
+				PF32(h[i].quat + 4), PF32(h[i].quat + 8), opt);
+			IOHIDEventAppendEvent(hand[i], t, 0); IOHIDEventAppendEvent(hand[i], q, 0);
+			CFRelease(t); CFRelease(q);
+		}
+		IOHIDEventAppendEvent(top, hand[0], 0); IOHIDEventAppendEvent(top, hand[1], 0);
+		CFRelease(hand[0]); CFRelease(hand[1]);
+	}
+	IOHIDEventRef gaze = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x71, 0xd, NULL, 0, 2);
+	IOHIDEventRef o = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, PF32(0x27), PF32(0x2b), PF32(0x2f), 1);
+	IOHIDEventRef d = IOHIDEventCreateRotationEvent(kCFAllocatorDefault, ts, PF32(0x37), PF32(0x3b), PF32(0x3f), 1);
+	IOHIDEventAppendEvent(gaze, o, 0); IOHIDEventAppendEvent(gaze, d, 0);
+	CFRelease(o); CFRelease(d);
+	IOHIDEventAppendEvent(top, gaze, 0);
+	CFRelease(gaze);
+	return top;
+}
+
+static IOHIDEventRef paloma_pose(const uint8_t* p, uint64_t ts) {
+	// the device's pose: position floats at +0x34, quaternion x y z w at +0x44
+	IOHIDEventRef e = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x72, 0xd, NULL, 0, P32(0xc));
+	IOHIDEventRef t = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, PF32(0x34), PF32(0x38), PF32(0x3c), 0);
+	IOHIDEventRef q = IOHIDEventCreateQuaternionOrientationEvent(kCFAllocatorDefault, ts, PF32(0x50), PF32(0x44), PF32(0x48), PF32(0x4c), 0);
+	IOHIDEventAppendEvent(e, t, 0); IOHIDEventAppendEvent(e, q, 0);
+	CFRelease(t); CFRelease(q);
 	return e;
 }
-// Models 2: a hinge sensor reports all the time (the SPU at 100 Hz), not only while the hinge moves: SpringBoard
-// keeps a partly open phone's fold state (the outer screen's glass blur while it is open part way) only while
-// reports arrive, and dropped it about a second after the last one (holding the launcher's slider still at 30
-// degrees cleared the blur; re-sending the same angle every 50 ms kept it). So between moves the angle is reported
-// again every 100 ms while the phone is part open (closed or flat it rests: nothing depends on it there). Measured
-// at 30 degrees: every 100 ms (and 50) keeps the blur, every 150 ms or slower loses it; backboardd then spends
-// ~70% of a core and SpringBoard ~20% drawing the live blur, the same at 50 and 100 ms (the reports themselves cost
-// nothing measurable: 1-5% at 150-800 ms, where the blur is gone).
-static volatile int hinge_moving;
-static volatile int hinge_stream_ms = 100;   // "hingestream <ms>": the interval (0: off)
-static void avp_send_angle(double deg);
-static IOHIDEventRef hinge_event(void);
-static pthread_mutex_t cmd_mu;
-static void* hinge_stream_thread(void* arg) {
-	for (;;) {
-		int ms = hinge_stream_ms;
-		usleep((ms > 0 ? ms : 250) * 1000);
-		pthread_mutex_lock(&cmd_mu);
-		if (ms > 0 && hinge_svc.service && !hinge_moving && hinge_deg > 0.5 && hinge_deg < 179.5) {
-			hinge_vel = 0;
-			hinge_phase = 2;
-			dispatch_event(&hinge_svc, hinge_event());
-			avp_send_angle(hinge_deg);
-		}
-		pthread_mutex_unlock(&cmd_mu);
-	}
-	return NULL;
-}
-// Models 2: the hinge as Apple's Simulator gives it. The Duo's runtime (24B91016s) has locationd's
-// CMDeviceStateRelayManager: its CLAVPMonitor matches a service {0xff61, 0x5b} and takes vendor-defined events from it
-// whose data is an IOCFSerialize'd dictionary (at most 256 bytes) {source, type, value}: "hinge-slider-control" /
-// "range" / angle in degrees, "orientation-picker-control" / "enum" / "portrait" (also landscape-left, landscape-right,
-// faceup, facedown, ambiguous); a button event (type 3) carries the standby state in field (3 << 16) | 2. Once it has
-// angle, orientation and standby, the relay interpolates the angle and publishes it on its own virtual services
-// "CoreMotion_DeviceStateRelay_Crane" {0xff0c, 0x21} and "_DeviceState" {0xff0c, 0x22}. CoreMotion's angle notifier
-// in SpringBoard then reads the relay and ignored hinge_svc: with locationd running (feature "location") the fold
-// went nowhere. hinge_svc stays for boots without locationd, where it is the only hinge.
-static void avp_send(NSDictionary* d) {
-	if (!avp_svc.service) return;
-	CFDataRef data = IOCFSerialize((CFTypeRef)d, 0);
-	if (!data) { slog("avp: IOCFSerialize failed"); return; }
-	IOHIDEventRef e = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, mach_absolute_time(), 0xff61, 0x5b, 0,
-		CFDataGetBytePtr(data), CFDataGetLength(data), 0);
-	CFRelease(data);
-	dispatch_event(&avp_svc, e);
-}
-// whole degrees: IOCFSerialize takes integer CFNumbers only (a fractional angle failed to serialize and was dropped,
-// so a move whose steps were not whole degrees, 0 -> 90 in 1.5 degree steps, reached the relay half the time)
-static void avp_send_angle(double deg) {
-	avp_send(@{ @"source": @"hinge-slider-control", @"type": @"range", @"value": @((long)lround(deg)) });
-}
-// the device orientation as the relay's orientation picker names it (Simulator's values; portraitUpsideDown has none)
-static NSString* avp_orientation_name(void) {
-	switch (cur_orientation()) {
-	case 3: return @"landscape-left";
-	case 4: return @"landscape-right";
-	case 5: return @"faceup";
-	case 6: return @"facedown";
-	default: return @"portrait";
-	}
-}
-static void avp_send_orientation(void) {
-	avp_send(@{ @"source": @"orientation-picker-control", @"type": @"enum", @"value": avp_orientation_name() });
-}
-// the inputs besides the angle the relay waits for: the device orientation, not in standby
-static void avp_send_pose(void) {
-	if (!avp_svc.service) return;
-	IOHIDEventRef b = IOHIDEventCreateButtonEvent(kCFAllocatorDefault, mach_absolute_time(), 0, 0, 0);
-	if (b) { IOHIDEventSetIntegerValue(b, (3 << 16) | 2, 0); dispatch_event(&avp_svc, b); }
-	avp_send_orientation();
-}
-static IOHIDEventSystemRef_ hid_system;
 
-static Boolean v_open(void* t, void* r, IOOptionBits o) {
-	// Speed 34: NULL-safe: after the idle detach (_IOHIDServiceTerminate) IOKit calls close / unschedule with a NULL
-	// target (backboardd crashed in v_close on the first gate)
-	slog("v_open %s", t ? ((VService*)t)->name : "(null)");
-	return true;
-}
-static void v_close(void* t, void* r, IOOptionBits o) { slog("v_close %s", t ? ((VService*)t)->name : "(null)"); }
-static CFTypeRef v_copyProperty(void* t, void* r, CFStringRef key) {
-	VService* s = t;
-	if (!s || !s->props) return NULL;
-	CFTypeRef v = CFDictionaryGetValue(s->props, key);
-	return v ? CFRetain(v) : NULL;
-}
-static VService trackpad_svc;
-static Boolean v_setProperty(void* t, void* r, CFStringRef key, CFTypeRef value) {
-	// keyboard: logged (timestamped) to find when the hardware-keyboard session is up, see the settle in handle_line
-	if (t == &keyboard_svc && g_logf && key) {
-		char k[96] = ""; CFStringGetCString(key, k, sizeof k, kCFStringEncodingUTF8);
-		slog("v_setProperty keyboard %s", k);
-	}
-	// Inputs 2: an iPad's mouse / trackpad keeps what backboardd sets (pointer acceleration, tracking speed ...) and
-	// answers it back, as Apple's SimHIDVirtualServicePropertyProvider does for every service
-	VService* s = t;
-	if (s && key && value && (s == &pointer_svc || s == &trackpad_svc) && s->props) {
-		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, s->props);
-		CFDictionarySetValue(m, key, value);
-		s->props = m;   // (the old one is not released: copyProperty may be reading it on another thread)
-		slog("v_setProperty %s %s = %s", s->name, [(__bridge NSString*)key UTF8String], [[(id)value description] UTF8String]);
-	}
-	return true;
-}
-static void v_setEventCallback(void* t, void* r, void* cb, void* a, void* b) {
-	slog("v_setEventCallback %s cb=%p", t ? ((VService*)t)->name : "(null)", cb);
-}
-static void v_schedule(void* t, void* r, dispatch_queue_t q) {
-	VService* s = t;
-	if (!s) return;
-	if (q) dispatch_retain(q);
-	s->queue = q;
-	slog("v_schedule %s queue=%p", s->name, q);
-}
-static void v_unschedule(void* t, void* r, dispatch_queue_t q) {
-	if (!t) { slog("v_unschedule (null)"); return; }
-	slog("v_unschedule %s", ((VService*)t)->name);
-	((VService*)t)->queue = NULL;
-}
-static IOHIDEventRef v_copyEvent(void* t, void* r, uint32_t type, IOHIDEventRef m, IOOptionBits o) {
-	if (t == &hinge_svc && (type == kIOHIDEventTypeHingeAngle || type == 0)) { slog("hinge copyEvent %.1f", hinge_deg); return hinge_event(); }
-	return NULL;
-}
-static IOReturn v_setOutputEvent(void* t, void* r, IOHIDEventRef e) { return 0; }
-static IOHIDEventRef v_copyMatchingEvent(void* t, void* r, CFDictionaryRef m) {
-	if (t == &hinge_svc) { slog("hinge copyMatchingEvent %.1f", hinge_deg); return hinge_event(); }
-	return NULL;
-}
-
-static const VirtualCallbacks callbacks = { 2, v_open, v_close, v_copyProperty, v_setProperty, v_setEventCallback,
-	v_schedule, v_unschedule, v_copyEvent, v_setOutputEvent, v_copyMatchingEvent };
-
-static CFDictionaryRef make_props(NSString* product, int page, int usage, NSDictionary* extra) {
-	NSMutableDictionary* d = [NSMutableDictionary dictionaryWithDictionary:@{
-		@"PrimaryUsagePage": @(page), @"PrimaryUsage": @(usage),
-		@"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @(page), @"DeviceUsage": @(usage) } ],
-		@"Product": product, @"Transport": @"Virtual", @"Built-In": @YES, @"Authenticated": @YES,
-		@"VendorID": @0x5ac, @"ProductID": @0, @"LocationID": @0 }];
-	if (extra) [d addEntriesFromDictionary:extra];
-	return (CFDictionaryRef)[d retain];
-}
-
-static void add_service(IOHIDEventSystemRef_ sys, VService* s) {
-	s->service = _IOHIDServiceCreateVirtual(kCFAllocatorDefault, s->id, &callbacks, s, NULL);
-	if (!s->service) { slog("could not create %s", s->name); return; }
-	_IOHIDEventSystemAddService(sys, s->service);
-	slog("added %s service (id 0x%llx)", s->name, (unsigned long long)s->id);
-}
-
-static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000ull + ts.tv_nsec; }
-
-// Speed 34: detach the keyboard service again after SIMHID_KB_IDLE_S (default 30; 0 = never) without a key, as a
-// hardware keyboard that goes away. While one is attached UIKit runs in hardware-keyboard mode, and SpringBoard's
-// focus system then walks the focus environment on every app transition: +80-100 ms of SpringBoard CPU per warm
-// Settings tap (630-720 ms vs 530-550 fresh), which is what "the aged system" was (the gate types into Spotlight /
-// Settings search, and the attach stayed for the rest of the boot). The next key attaches it again (with the settle).
-extern void _IOHIDEventSystemRemoveService(IOHIDEventSystemRef_, IOHIDServiceRef);
-extern void _IOHIDServiceTerminate(IOHIDServiceRef);
-static uint64_t kb_last_ns;
-static uint64_t kb_idle_ns;  // idle detach of the client that sent the last key (kbidle, else SIMHID_KB_IDLE_S)
-static uint64_t kb_default_idle_ns;
-static int kb_down;  // keys held (no detach while one is down)
-// Issue #91: a hardware keyboard connected on purpose (x86sim keyboard hardware connect, now or saved for this boot)
-// keeps the keyboard service attached for the whole boot, as Apple's simulator has its keyboard: UIKit stays in
-// hardware-keyboard mode, so a focused text field shows no software keyboard, also before the first key and after an
-// idle pause. Without that choice the service stays on demand (Speed 34 above). Pinned: no idle detach.
-static bool kb_pinned;
-// x86Sim arm64: handle_line runs under cmd_mu (one command at a time, from every client's thread) instead of
-// dispatch_sync onto a queue: dispatch_sync from the socket pthread was observed to consume socket bytes without ever
-// running the block under the A64 JIT (no touch logs, no UI). Mutex + direct call stays on this GuestThread.
-static pthread_mutex_t cmd_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t kb_cv = PTHREAD_COND_INITIALIZER;
-// Sleeps on kb_cv while no keyboard is attached (or it never detaches) instead of polling every 2 s for the whole
-// boot: a thread that woke up while backboardd was being torn down at phone shutdown called through a stub that no
-// longer pointed at code (guest pc garbage right after its sleep(2), backboardd crash reports at the end of boots).
-// Woken by a key under cmd_mu. While a keyboard is attached it polls as before (pthread_cond_timedwait never timed
-// out here: the keyboard stayed attached).
-static void* kb_idle_thread(void* arg) {
-	pthread_mutex_lock(&cmd_mu);
-	for (;;) {
-		const uint64_t idle = kb_idle_ns ? kb_idle_ns : kb_default_idle_ns;   // ~0: never
-		if (!keyboard_svc.service || !hid_system || idle == ~0ull || kb_pinned) {
-			pthread_cond_wait(&kb_cv, &cmd_mu);
-			continue;
-		}
-		pthread_mutex_unlock(&cmd_mu);
-		sleep(2);
-		pthread_mutex_lock(&cmd_mu);
-		// a key-down whose key-up never came (viewer lost focus with a key held) must not keep the keyboard attached
-		// forever (+90 ms per tap): held keys count only for 10 minutes after the last key
-		const uint64_t since = now_ns() - kb_last_ns;
-		if (!keyboard_svc.service || kb_pinned || kb_idle_ns == ~0ull || !((kb_down <= 0 || since > 600000000000ull) && since > idle))
-			continue;
-		IOHIDServiceRef sv = keyboard_svc.service;
-		keyboard_svc.service = NULL;
-		_IOHIDEventSystemRemoveService(hid_system, sv);
-		_IOHIDServiceTerminate(sv);
-		CFRelease(sv);
-		kb_down = 0;
-		slog("keyboard detached (idle)");
-	}
-	return NULL;
-}
-
-static void dispatch_event(VService* s, IOHIDEventRef e) {
-	if (!s->service || !e) {
-		slog("dispatch_event drop service=%p e=%p", s ? s->service : NULL, e);
-		if (e) CFRelease(e);
-		return;
-	}
-	// x86Sim arm64: call _IOHIDServiceDispatchEvent on this thread. dispatch_async onto the
-	// service queue / main queue was a silent no-op under the JIT for socket-thread producers
-	// (reads happened, UI never saw touches). Direct dispatch matches Indigo's in-thread path.
-	_IOHIDServiceDispatchEvent(s->service, e);
-	CFRelease(e);
-}
-
-// --- events
-
-static bool touching;
-static uint64_t touch_up_ns;  // last touch lift (focus guard for keys, see handle_line)
-static uint32_t touch_identity = 2;
-
-static void send_touch(const char* phase, double x, double y, int edge) {
-	bool down = !strcmp(phase, "down"), up = !strcmp(phase, "up"), move = !strcmp(phase, "move");
-	if (!down && !up && !move) return;
-	if (move && !touching) return;
-	if (down) { if (touching) send_touch("up", x, y, 0); touching = true; touch_identity++; touch_edge = edge; }
-	// (a single-finger down while two fingers are down: the two-finger contact is lifted first, see send_touch2)
-	if (up) { if (!touching) return; touching = false; touch_up_ns = now_ns(); }
-	uint64_t ts = mach_absolute_time();
-	// Apple's SimulatorHID passes the same mask on every phase: moves keep the contact bits too (Prathamesh913, #1)
-	uint32_t mask = kDigitizerPosition | kDigitizerTouch | kDigitizerRange | kDigitizerIdentity;
-	mask |= edge_mask[touch_edge];
-	bool in = !up;
-	IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, ts, kDigitizerTransducerHand, 0, 0, mask, 0,
-		x, y, 0, in ? 1 : 0, 0, in, in, 0);
-	IOHIDEventSetIntegerValue(hand, kFieldDigitizerIsDisplayIntegrated, 1);
-	IOHIDEventRef finger = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, ts, 1, touch_identity, mask,
-		x, y, 0, in ? 1 : 0, 0, in, in, 0);
-	IOHIDEventSetIntegerValue(finger, kFieldDigitizerIsDisplayIntegrated, 1);
-	IOHIDEventAppendEvent(hand, finger, 0);
-	CFRelease(finger);
-	slog("touch %s (%.4f,%.4f) edge=%d svc=%s %p queue=%p", phase, x, y, touch_edge, cur_touch->name, cur_touch->service, cur_touch->queue);
-	dispatch_event(cur_touch, hand);
-}
-
-// x86Sim: two fingers in one hand event, as a multi-touch digitizer reports them (the hand carries the centroid; a
-// finger child per contact with its own index and identity; range/touch/identity bits on every event).
-static bool touching2;
-static uint32_t touch2_identity = 1000;
-static void send_touch2(const char* phase, double x1, double y1, double x2, double y2) {
-	bool down = !strcmp(phase, "down"), up = !strcmp(phase, "up"), move = !strcmp(phase, "move");
-	if (!down && !up && !move) return;
-	if (move && !touching2) return;
-	if (down) {
-		if (touching) send_touch("up", x1, y1, 0);
-		if (touching2) send_touch2("up", x1, y1, x2, y2);
-		touching2 = true; touch2_identity += 2;
-	}
-	if (up) { if (!touching2) return; touching2 = false; }
-	uint64_t ts = mach_absolute_time();
-	// Apple's SimulatorHID passes the same mask on every phase: moves keep the contact bits too (Prathamesh913, #1)
-	uint32_t mask = kDigitizerPosition | kDigitizerTouch | kDigitizerRange | kDigitizerIdentity;
-	mask |= edge_mask[0];
-	bool in = !up;
-	IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, ts, kDigitizerTransducerHand, 0, 0, mask, 0,
-		(x1 + x2) / 2, (y1 + y2) / 2, 0, in ? 1 : 0, 0, in, in, 0);
-	IOHIDEventSetIntegerValue(hand, kFieldDigitizerIsDisplayIntegrated, 1);
-	double xs[2] = { x1, x2 }, ys[2] = { y1, y2 };
-	for (int i = 0; i < 2; i++) {
-		IOHIDEventRef finger = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, ts, i + 1, touch2_identity + i, mask,
-			xs[i], ys[i], 0, in ? 1 : 0, 0, in, in, 0);
-		IOHIDEventSetIntegerValue(finger, kFieldDigitizerIsDisplayIntegrated, 1);
-		IOHIDEventAppendEvent(hand, finger, 0);
-		CFRelease(finger);
-	}
-	dispatch_event(cur_touch, hand);
-}
-
-static void send_key(VService* s, uint32_t page, uint32_t usage, bool down) {
-	dispatch_event(s, IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, mach_absolute_time(), page, usage, down, 0));
-}
-
-typedef struct { int fd; uint64_t kb_idle_ns; int kb_settle_ms; } Client;  // kb_idle_ns 0: default; kb_settle_ms -1: default
-
-// x86Sim (RAM 2): the time of the last user input, for cli/libexec/jetsam.py (an app the user is touching or typing
-// into is never reclaimed): <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/tmp/x86sim-input, its mtime touched at each touch,
-// key or button command (at most once a second).
-static void note_input(void) {
-	static uint64_t last;
-	static char path[256];
-	uint64_t t = now_ns();
-	if (last && t - last < 1000000000ull) return;
-	last = t;
-	if (!*path) {
-		const char* dir = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY") ?: getenv("HOME") ?: "/tmp";
-		snprintf(path, sizeof(path), "%s/tmp/x86sim-input", dir);
-	}
-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd >= 0) { (void)!write(fd, "1\n", 2); close(fd); }
-}
-
-// --- Inputs 2: what Apple's simulator offers beyond touches and the basic buttons
-// Device orientation, as Xcode's in-device helper dthidd sets it for DeviceHub's Rotate Left / Right and devicectl device
-// orientation (BackBoardServices' automation call, UIDeviceOrientation values). We call it from backboardd itself. The
-// result also goes to <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/orientation (its name) for the launcher and the CLI.
-static const char* const orient_names[7] = { "unknown", "portrait", "portraitUpsideDown", "landscapeLeft", "landscapeRight",
-	"faceUp", "faceDown" };
-static void (*bks_set_orientation)(int);
-static int (*bk_get_orientation)(void), (*bk_get_nonflat_orientation)(void);
-static bool load_bks(void) {
-	if (bks_set_orientation) return true;
-	void* h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
-	bks_set_orientation = h ? dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
-	bk_get_orientation = h ? dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
-	bk_get_nonflat_orientation = h ? dlsym(h, "BKHIDServicesGetNonFlatDeviceOrientation") : NULL;
-	return bks_set_orientation && bk_get_orientation;
-}
-static void write_shared_file(const char* name, const char* text) {
-	const char* d = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
-	if (!d) return;
-	char p[1100], t[1110];
-	snprintf(p, sizeof p, "%s/%s", d, name);
-	snprintf(t, sizeof t, "%s.tmp", p);
-	FILE* f = fopen(t, "w");
-	if (!f) return;
-	fprintf(f, "%s\n", text);
-	fclose(f);
-	rename(t, p);
-}
-// the device orientation (UIDeviceOrientation, 1..6), 1 before BackBoardServices is loaded
-static int cur_orientation(void) {
-	return bk_get_orientation ? bk_get_orientation() : 1;
-}
-static void note_orientation(void) {
-	int o = bk_get_orientation ? bk_get_orientation() : 0;
-	write_shared_file("orientation", orient_names[o >= 0 && o < 7 ? o : 0]);
-	slog("orientation now %d (%s)", o, orient_names[o >= 0 && o < 7 ? o : 0]);
-}
-// orientation <name|1..6> | rotate left|right   (iPhone, iPad: devicectl says "Device Orientation is not supported" for
-// Apple's Vision Pro, Apple TV and Apple Watch simulators). Rotate left turns the device counterclockwise: portrait ->
-// landscapeLeft -> portraitUpsideDown -> landscapeRight (devicectl device orientation rotate left).
-static void set_orientation(const char* arg, int rotate) {
-	if (platform != P_IOS) { slog("no orientation on this device"); return; }
-	if (!load_bks()) { slog("orientation: BackBoardServices calls not found"); return; }
-	int o = -1;
-	if (rotate) {
-		static const int left_of[7] = { 3, 3, 4, 2, 1, 3, 3 }, right_of[7] = { 4, 4, 3, 1, 2, 4, 4 };
-		int cur = bk_get_nonflat_orientation ? bk_get_nonflat_orientation() : bk_get_orientation();
-		if (cur < 0 || cur > 6) cur = 1;
-		o = rotate < 0 ? left_of[cur] : right_of[cur];
-	} else if (arg && *arg) {
-		for (int i = 1; i < 7; i++) if (!strcasecmp(arg, orient_names[i])) o = i;
-		if (o < 0 && arg[0] >= '1' && arg[0] <= '6' && !arg[1]) o = arg[0] - '0';
-		if (o < 0) { slog("unknown orientation %s", arg); return; }
-	}
-	if (o > 0) { bks_set_orientation(o); slog("orientation -> %d (%s)", o, orient_names[o]); usleep(50000); }
-	note_orientation();
-	// Models 2: a two-screen phone's relay and device state take the orientation too (a half open landscape pose)
-	if (o > 0 && hinge_svc.service) { avp_send_orientation(); post_device_state(hinge_deg); }
-}
-
-// Biometrics as SimulatorCoreDevicePlugin does them for DeviceHub's Face ID / Touch ID / Optic ID menus and devicectl device
-// simulate biometrics: enrollment is the state of the darwin notification com.apple.BiometricKit.enrollmentChanged
-// (1 enrolled), a finger / face / eyes presented is com.apple.BiometricKit_Sim.<fingerTouch|pearl|oyster>.<match|nomatch>.
-static void biometric(const char* what, const char* kind) {
-	if (!strcmp(what, "enroll") || !strcmp(what, "unenroll")) {
-		int tok;
-		if (notify_register_check("com.apple.BiometricKit.enrollmentChanged", &tok) == NOTIFY_STATUS_OK) {
-			notify_set_state(tok, !strcmp(what, "enroll"));
-			notify_cancel(tok);
-		}
-		notify_post("com.apple.BiometricKit.enrollmentChanged");
-		slog("biometric %s", what);
-		return;
-	}
-	bool match = !strcmp(what, "match");
-	if (!match && strcmp(what, "nomatch")) { slog("biometric: enroll|unenroll|match|nomatch, not %s", what); return; }
-	// the kind the device has: an explicit face|touch|optic, else every kind this platform's BiometricKit knows (it only
-	// listens for its own)
-	const char* kinds[3] = { NULL, NULL, NULL };
-	if (kind && !strcmp(kind, "face")) kinds[0] = "pearl";
-	else if (kind && !strcmp(kind, "touch")) kinds[0] = "fingerTouch";
-	else if (kind && !strcmp(kind, "optic")) kinds[0] = "oyster";
-	else if (platform == P_XR) kinds[0] = "oyster";
-	else { kinds[0] = "pearl"; kinds[1] = "fingerTouch"; }
-	for (int i = 0; i < 3 && kinds[i]; i++) {
-		char n[96];
-		snprintf(n, sizeof n, "com.apple.BiometricKit_Sim.%s.%s", kinds[i], match ? "match" : "nomatch");
-		notify_post(n);
-		slog("biometric: posted %s", n);
-	}
-}
-
-// The simulated game controller (gamepad_svc): Indigo's order, as DeviceKit fills IndigoHIDMessageForGameControllerEvent
-// from a GCExtendedGamepad: up down left right A B X Y L1 R1 L2 R2 LX LY RX RY (buttons 0..1, sticks -1..1, y up)
-static double pad[16];
-static const char* const pad_names[12] = { "up", "down", "left", "right", "a", "b", "x", "y", "l1", "r1", "l2", "r2" };
-static void gamepad_send(void) {
-	int32_t f[16];
-	for (int i = 0; i < 16; i++) f[i] = (int32_t)(pad[i] * 65536.0);
-	dispatch_event(&gamepad_svc, IOHIDEventCreateGameControllerEvent(kCFAllocatorDefault, mach_absolute_time(), 1,
-		f[0], f[1], f[2], f[3], f[6], f[7], f[4], f[5], f[12], f[13], f[14], f[15], f[8], f[10], f[9], f[11], 0));
-}
-// gamepad <button> down|up | gamepad press <button> | gamepad stick left|right <x> <y> | gamepad state <16 values>
-static void gamepad_line(const char* line) {
-	if (!gamepad_svc.service) { slog("no game controller on this device"); return; }
-	char a[16] = "", b[16] = "";
-	double x, y;
-	if (sscanf(line, "gamepad stick %15s %lf %lf", a, &x, &y) == 3) {
-		int i = !strcmp(a, "right") ? 14 : 12;
-		pad[i] = x; pad[i + 1] = y;
-	} else if (!strncmp(line, "gamepad state", 13)) {
-		const char* p = line + 13;
-		for (int i = 0; i < 16; i++) {
-			int used = 0;
-			if (sscanf(p, " %lf%n", &pad[i], &used) != 1) break;
-			p += used;
-		}
-	} else if (sscanf(line, "gamepad %15s %15s", a, b) == 2) {
-		bool press = !strcmp(a, "press");
-		const char* name = press ? b : a;
-		int i = -1;
-		for (int k = 0; k < 12; k++) if (!strcasecmp(name, pad_names[k])) i = k;
-		if (i < 0) { slog("unknown gamepad button %s", name); return; }
-		if (press) {
-			pad[i] = 1; gamepad_send();
-			pthread_mutex_unlock(&cmd_mu); usleep(100000); pthread_mutex_lock(&cmd_mu);
-			pad[i] = 0;
-		} else pad[i] = !strcmp(b, "down") ? 1 : 0;
-	} else { slog("bad gamepad command: %s", line); return; }
-	gamepad_send();
-	note_input();
-	slog("gamepad %s", line + 8);
-}
-
-// The buttons Apple's simulator presses (backboardd's names in brackets, read from its log with Indigo button messages
-// sent to Xcode 27's simulators): page << 16 | usage, per platform where they differ
-static uint32_t button_usage(const char* n) {
-	struct { const char* name; uint32_t ios, tv, watch, xr; } t[] = {
-		{ "home", 0xc0040, 0xc0040, 0xc0040, 0xc0040 },        // [Home] Home button; watch: crown press; Vision Pro: crown press
-		{ "lock", 0xc0030, 0xc0030, 0xc0030, 0xc0030 },        // [Lock] side / sleep button; tvOS [Power]
-		{ "power", 0xc0030, 0xc0030, 0xc0030, 0xc0030 },
-		// the Watch's side button is its own usage (CoreDevice ConsumerPage.watchSideButton, Carousel's "pill");
-		// an iPhone's side button is Lock
-		{ "side", 0xc0030, 0xc0030, 0xc0095, 0xc0030 },
-		{ "volup", 0xc00e9, 0xc00e9, 0xc00e9, 0xc00e9 },
-		{ "voldown", 0xc00ea, 0xc00ea, 0xc00ea, 0xc00ea },
-		{ "siri", 0xc00cf, 0xc0004, 0xc00cf, 0xc00cf },        // [VoiceCommand]; the Siri Remote's is [Microphone]
-		{ "action", 0xb002d, 0, 0xff010200, 0xb002d },         // [Action]: iPhone 15 Pro+ (Telephony), Watch Ultra (Apple vendor)
-		{ "wallet", 0xc01ba, 0, 0xc01ba, 0xc01ba },            // [DigitalWallet] (Apple Pay double click)
-		{ "playpause", 0xc00cd, 0xc00cd, 0xc00cd, 0xc00cd },   // [PlayOrPause]
-		{ "tv", 0xc0060, 0xc0060, 0xc0060, 0xc0060 },          // [TV] the Siri Remote's TV / Control Center button
-		{ "select", 0xc0080, 0xc0080, 0xc0080, 0xc0080 },      // [Select] the Siri Remote's click
-		{ "mute", 0xc00e2, 0xc00e2, 0xc00e2, 0xc00e2 },
-		{ "back", 0xc0224, 0xc0224, 0xc0224, 0xc0224 },        // [ACBack]
-		// the Siri Remote's Back is GenericDesktop 0x86 [Menu] in Apple's simulator (one level back, as Menu Escape 0x46,
-		// which this was until Inputs 2); elsewhere Menu Escape
-		{ "menu", 0xc0046, 0x10086, 0xc0046, 0xc0046 },
-	};
-	for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
-		if (!strcmp(n, t[i].name))
-			return platform == P_TV ? t[i].tv : platform == P_WATCH ? t[i].watch : platform == P_XR ? t[i].xr : t[i].ios;
-	return 0;
-}
-
-// Apple Watch hand gestures, as Apple's watchOS SimulatorHID does with an Indigo watch gesture message: WatchGestures'
-// -[WAGSimulatorServerInterface handleGestureType:] (backboardd then delivers a GenericGesture event to the focused
-// app / Carousel). Types seen in Apple's watchOS 27.2 simulator: 0 opens the Smart Stack from the watch face (double
-// tap), 1 closes it again (wrist flick); 2 and 3 did nothing visible.
-static void watch_gesture(int type) {
+#if P_WATCH
+static void watch_gesture(uint32_t type) {
+	// Apple's watchOS SimulatorHID hands it to WatchGestures' -[WAGSimulatorServerInterface handleGestureType:]
 	static id wag;
-	if (!wag) {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
 		dlopen("/System/Library/PrivateFrameworks/WatchGestures.framework/WatchGestures", RTLD_NOW);
 		Class c = objc_getClass("WAGSimulatorServerInterface");
 		wag = c ? [[c alloc] init] : nil;
-	}
-	if (!wag) { slog("gesture: no WAGSimulatorServerInterface"); return; }
-	((void (*)(id, SEL, long))objc_msgSend)(wag, sel_registerName("handleGestureType:"), type);
-	slog("gesture %d", type);
-}
-
-static bool hwkb_on = true;   // the hardware keyboard's connection (hwkb connect|disconnect)
-// Keyboard: the hardware keyboard's connection (hwkb, below): GraphicsServices' simulator state, remembered in
-// <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/hwkeyboard (connected | disconnected) for the next boot and the host's tools
-static void hwkb_set(bool on) {
-	int tok;
-	hwkb_on = on;
-	if (notify_register_check("GSEventHardwareKeyboardAttached", &tok) == NOTIFY_STATUS_OK) {
-		notify_set_state(tok, on ? 1 : 0);
-		notify_cancel(tok);
-	}
-	notify_post("GSEventHardwareKeyboardAttached");
-	write_shared_file("hwkeyboard", on ? "connected" : "disconnected");
-	slog("hardware keyboard %s", on ? "connected" : "disconnected");
-}
-// the connected hardware keyboard's service, attached for the rest of the boot (issue #91, kb_pinned); a disconnect
-// lets the idle detach have it again
-static void hwkb_pin(bool on) {
-	kb_pinned = on;
-	if (on && !keyboard_svc.service && hid_system) {
-		add_service(hid_system, &keyboard_svc);
-		slog("keyboard attached (hardware keyboard connected)");
-	}
-	kb_last_ns = now_ns();
-	pthread_cond_signal(&kb_cv);
-}
-// backboardd attaches the hardware keyboard itself whenever a keyboard service arrives (GSEventHardwareKeyboardAttached
-// went 0 -> 1 at our on-demand keyboard's first key): while disconnected it is put back at once, so keys of a
-// disconnected keyboard still type (as in Apple's simulator) and the software keyboard stays up
-static void hwkb_watch(void) {
-	int tok;
-	notify_register_dispatch("GSEventHardwareKeyboardAttached", &tok, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(int t) {
-		uint64_t st = 0;
-		notify_get_state(t, &st);
-		pthread_mutex_lock(&cmd_mu);
-		if (!hwkb_on && (st & 1)) {
-			slog("hardware keyboard attached by the system (state %llu) while disconnected: detached again", (unsigned long long)st);
-			hwkb_set(false);
-		}
-		pthread_mutex_unlock(&cmd_mu);
 	});
+	if (!wag) { slog("Failed to allocate WAGSimulatorServerInterface"); return; }
+	((void (*)(id, SEL, long))objc_msgSend)(wag, sel_registerName("handleGestureType:"), type);
 }
-// <data>/hwkeyboard: 1 connected, 0 disconnected, -1 never chosen (on demand)
-static int hwkb_saved(void) {
-	const char* d = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
-	char p[1100], t[32] = "";
-	if (!d) return -1;
-	snprintf(p, sizeof p, "%s/hwkeyboard", d);
-	FILE* f = fopen(p, "r");
-	if (!f) return -1;
-	if (!fgets(t, sizeof t, f)) *t = 0;
-	fclose(f);
-	return !strncmp(t, "disconnected", 12) ? 0 : !strncmp(t, "connected", 9) ? 1 : -1;
+#endif
+
+// type 1 (and a type 2 with a code nobody has): the value at +0x10 picks it
+static IOHIDEventRef type1_event(const uint8_t* p, uint64_t ts, uint32_t v) {
+	if (v == 301 || v == 302) return paloma_collection(p, ts);
+	if (v == 300) return paloma_pose(p, ts);
+#if P_WATCH
+	if (v == 0x46) { watch_gesture(P32(0x14)); return NULL; }
+#endif
+	uint32_t len = v > 0x8c ? 0x8c : v;   // Apple's takes <v> bytes from +0x14 (the payload has 0x8c left)
+	return IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x10, 0xd, p + 0x14, len, P32(0xc));
 }
 
-static bool handle_inputs2(char* line) {
-	char a[32] = "", b[32] = "";
-	if (!strcmp(line, "appswitcher")) {
-		// DeviceHub's App Switcher: the home button pressed twice in quick succession (SpringBoard counts the presses
-		// itself for a sender without press counting: "SpringBoard is providing emulation"), also on Face ID models
-		uint32_t u = button_usage("home");
-		for (int i = 0; i < 2; i++) {
-			send_key(&buttons_svc, u >> 16, u & 0xffff, true);
-			pthread_mutex_unlock(&cmd_mu); usleep(60000); pthread_mutex_lock(&cmd_mu);
-			send_key(&buttons_svc, u >> 16, u & 0xffff, false);
-			if (!i) { pthread_mutex_unlock(&cmd_mu); usleep(80000); pthread_mutex_lock(&cmd_mu); }
-		}
-		note_input();
-		slog("appswitcher");
-		return true;
+// the Indigo button codes (SimulatorKit's IndigoHIDButtonKeyCode) and what Apple's makes of them: page << 16 | usage
+static uint32_t button_usage(uint32_t code) {
+	switch (code) {
+	case 0: return 0xc0040;        // home / menu
+	case 1: return 0xc0030;        // lock / power
+	case 0x190: return 0xc0080;    // select
+	case 0x191: return 0x10086;    // the Siri Remote's menu (back)
+	case 0x192: return 0xc0060;    // TV
+	case 0x193: return 0xc0004;    // the Siri Remote's microphone
+	case 0x194: return 0xc00cd;    // play / pause
+	case 0x195: return 0xc00e9;    // volume up
+	case 0x196: return 0xc00ea;    // volume down
+	case 0x197: return 0xc0204;
+	case 500: return 0xc01ba;      // wallet
+	case 0x3f0: return 0xc00b8;
+	case 0x3f2: return 0xc00cf;    // Siri
+	case 2000: return 0xc0223;
+	case 2001: return 0xc0224;
+	case 3000: return 0xc0095;     // the Watch's side button
+	case 3001: return 0xff010200;  // the Watch Ultra's action button
+	case 3002: return 0xb002d;     // the iPhone's action button
 	}
-	if (sscanf(line, "standby %31s", a) == 1) {
-		// iPhone StandBy, as SimulatorCoreDevicePlugin's StandBy show / hide: the state of the darwin notification
-		// com.apple.springboard.ambient.presentation (1 showing) + a post; SpringBoard presents it when the phone is
-		// locked and in landscape (Apple's simulator too)
-		if (platform != P_IOS) { slog("no StandBy on this device"); return true; }
-		int tok;
-		if (notify_register_check("com.apple.springboard.ambient.presentation", &tok) == NOTIFY_STATUS_OK) {
-			notify_set_state(tok, !strcmp(a, "show"));
-			notify_cancel(tok);
-		}
-		notify_post("com.apple.springboard.ambient.presentation");
-		slog("standby %s", a);
-		return true;
-	}
-	if (sscanf(line, "gesture %31s", a) == 1) {
-		if (platform != P_WATCH) { slog("no hand gestures on this device"); return true; }
-		watch_gesture(!strcmp(a, "doubletap") ? 0 : !strcmp(a, "wristflick") ? 1 : atoi(a));
-		note_input();
-		return true;
-	}
-	if (sscanf(line, "hwkb %31s", a) == 1) {
-		// Keyboard: I/O > Keyboard > Connect Hardware Keyboard, as CoreSimulator's -[SimDevice
-		// setHardwareKeyboardEnabled:keyboardType:error:] does it: CoreSimulatorBridge calls GraphicsServices'
-		// GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType(enabled, 0, type), which in a simulator is the state
-		// of the darwin notification GSEventHardwareKeyboardAttached (attached | country << 8 | type << 16) + a post
-		// (read in Apple's iOS 27.2 simulator: 1 at boot, 0 after a disconnect). UIKit reads it: disconnected, the
-		// software keyboard shows on every focus and stays up while keys come in (they still type).
-		if (!strcmp(a, "connect") || !strcmp(a, "on")) { hwkb_set(true); hwkb_pin(true); }
-		else if (!strcmp(a, "disconnect") || !strcmp(a, "off")) { hwkb_pin(false); hwkb_set(false); }
-		else slog("hwkb: connect|disconnect, not %s", a);
-		return true;
-	}
-	if (!strcmp(line, "shake")) {
-		// as DeviceHub's Shake (SimFeatureUIKitShakeDarwinNotification): UIKit turns it into a motion event for the key window
-		notify_post("com.apple.UIKit.SimulatorShake");
-		note_input();
-		slog("shake");
-		return true;
-	}
-	if (sscanf(line, "rotate %31s", a) == 1) {
-		set_orientation(NULL, !strcmp(a, "left") ? -1 : 1);
-		note_input();
-		return true;
-	}
-	if (!strncmp(line, "orientation", 11) && (line[11] == 0 || line[11] == ' ')) {
-		sscanf(line + 11, " %31s", a);
-		set_orientation(a, 0);
-		return true;
-	}
-	int hs;
-	if (sscanf(line, "hingestream %d", &hs) == 1) { hinge_stream_ms = hs < 0 ? 0 : hs; slog("hinge stream every %d ms", hinge_stream_ms); return true; }
-	if (sscanf(line, "biometric %31s %31s", a, b) >= 1) {
-		biometric(a, *b ? b : NULL);
-		return true;
-	}
-	if (!strncmp(line, "gamepad ", 8)) { gamepad_line(line); return true; }
-	return false;
+	return 0;
 }
 
-// --- the mouse wheel / touchpad scroll of every viewer: host/simhid/wheel.h has the gesture; here its outputs, and a
-// thread for its frames and pauses (under cmd_mu, as every command)
-static void handle_line(char* line, Client* cl);
-static VService* wheel_touch_svc;     // the finger's touchscreen (the @<screen> of the scroll that put it down)
-static uint64_t wheel_now(void);
-static int wheel_kind(void);
-static void wheel_screen_pt(double* w, double* h);
-static void wheel_out_touch(const char* phase, double x, double y);
-static void wheel_out_pointer_at(double x, double y);
-static void wheel_out_scroll(int crown, int phase, double dx, double dy);
-static void wheel_out_key(unsigned usage);
-static void wheel_log(const char* line);
-#include "wheel.h"
-static uint64_t wheel_now(void) { return now_ns(); }
-static VService* wheel_crown(void) { return crown_svc.service ? &crown_svc : &dial_svc; }
-static int wheel_kind(void) {
-	if (platform == P_TV) return WK_TV;
-	if (platform == P_WATCH) return wheel_crown()->service ? WK_CROWN : WK_NONE;
-	if (pointer_svc.service && (platform == P_XR || platform == P_IOS)) return WK_POINTER;
-	return platform == P_IOS ? WK_FINGER : WK_NONE;
-}
-static void wheel_screen_pt(double* w, double* h) {
-	static double sw, sh;
-	if (!sw) {
-		const char *ew = getenv("SIMULATOR_MAINSCREEN_WIDTH"), *eh = getenv("SIMULATOR_MAINSCREEN_HEIGHT"),
-			*es = getenv("SIMULATOR_MAINSCREEN_SCALE");
-		const double s = es && atof(es) > 0 ? atof(es) : 2;
-		sw = ew && atof(ew) > 0 ? atof(ew) / s : 390;
-		sh = eh && atof(eh) > 0 ? atof(eh) / s : 844;
+static IOHIDEventRef event_from(uint8_t* p) {
+	if (p[0x91] & 1) {   // the host's ns into mach ticks
+		uint64_t ns; memcpy(&ns, p + 4, 8);
+		uint64_t t = (uint64_t)((double)ns * ns_to_ticks);
+		memcpy(p + 4, &t, 8);
 	}
-	*w = sw; *h = sh;
+	uint64_t ts; memcpy(&ts, p + 4, 8);
+	const uint32_t type = P32(0), opt = P32(0xc);
+	CFAllocatorRef a = kCFAllocatorDefault;
+	switch (type) {
+	case 1: return type1_event(p, ts, P32(0x10));
+	case 2: {
+		const uint32_t code = P32(0x10), down = P32(0x14) & 1;
+		if (code == 0x2710) {   // a key (SimulatorKit's ForKeyboardArbitrary)
+			update_keyboard_type(P32(0x20));
+			return IOHIDEventCreateKeyboardEvent(a, ts, 7, P32(0x1c), down, opt);
+		}
+		if (code == 0x2711) return IOHIDEventCreateKeyboardEvent(a, ts, P32(0x24), P32(0x1c), down, opt);   // ForHIDArbitrary
+		if (code == 2002) return IOHIDEventCreateMouseEvent(a, ts, 0, 0, 0, down, opt);
+		const uint32_t u = button_usage(code);
+		if (u) return IOHIDEventCreateKeyboardEvent(a, ts, u >> 16, u & 0xffff, down, opt);
+		return type1_event(p, ts, code);
+	}
+	case 4: return IOHIDEventCreateTranslationEvent(a, ts, PF64(0x10), PF64(0x18), PF64(0x20), opt);
+	case 5: return IOHIDEventCreateRotationEvent(a, ts, PF64(0x10), PF64(0x18), PF64(0x20), opt);
+	case 6: {
+		const uint32_t how = P32(0x10);
+		if (how & 8) return IOHIDEventCreateScrollEvent(a, ts, PF64(0x14), PF64(0x1c), PF64(0x24), opt);
+		if (how & 0x10) return IOHIDEventCreateMouseEvent(a, ts, PF64(0x14), PF64(0x1c), PF64(0x24), 0, opt);
+		IOHIDEventRef e = IOHIDEventCreateScrollEvent(a, ts, PF64(0x14), PF64(0x1c), PF64(0x24), opt);
+		uint16_t ph; memcpy(&ph, p + 0x34, 2);
+		IOHIDEventSetPhase(e, ph);
+		IOHIDEventSetScrollMomentum(e, p[0x38]);
+		return e;
+	}
+	case 7: return IOHIDEventCreateScaleEvent(a, ts, PF64(0x10), PF64(0x18), PF64(0x20), opt);
+	case 9: return IOHIDEventCreateVelocityEvent(a, ts, PF64(0x14), PF64(0x1c), PF64(0x24), opt);
+	case 0xb: {   // a digitizer contact: index, identity, mask, x y z, pressure, twist, range, touch; then its fields
+		IOHIDEventRef e = IOHIDEventCreateDigitizerFingerEvent(a, ts, P32(0x10), P32(0x14), P32(0x18), PF64(0x1c), PF64(0x24),
+			PF64(0x2c), PF64(0x34), PF64(0x3c), P32(0x44), P32(0x48), opt);
+		const uint32_t F = 0xb << 16;
+		IOHIDEventSetIntegerValue(e, F | 4, P32(0x54));           // transducer type
+		IOHIDEventSetIntegerValue(e, F | 25, P32(0x50));          // display integrated
+		if (!P32(0x50)) {
+			IOHIDEventSetEventFlags(e, opt);
+			IOHIDEventSetIntegerValue(e, F | 8, P32(0x44));       // range
+			IOHIDEventSetIntegerValue(e, F | 9, P32(0x48));       // touch
+		}
+		if (P32(0x54) == 3) IOHIDEventSetIntegerValue(e, F | 22, 1);   // a hand: collection
+		if (PF64(0x70) != 0) {
+			IOHIDEventSetFloatValue(e, F | 20, PF64(0x70));      // major radius
+			IOHIDEventSetFloatValue(e, F | 21, PF64(0x78));      // minor radius
+			IOHIDEventSetFloatValue(e, F | 17, PF64(0x58));      // quality
+			IOHIDEventSetFloatValue(e, F | 18, PF64(0x60));      // density
+			IOHIDEventSetFloatValue(e, F | 19, PF64(0x68));      // irregularity
+		}
+		IOHIDEventSetIntegerValue(e, F | 27, P32(0x80));
+		return e;
+	}
+	case 0x11: return IOHIDEventCreateRelativePointerEvent(a, ts, PF64(0x10), PF64(0x18), PF64(0x20), P32(0x28), P32(0x28), opt);
+	case 0x17: {
+		uint16_t motion; memcpy(&motion, p + 0x14, 2);
+		return IOHIDEventCreateDockSwipeEvent(a, ts, P32(0x10), motion, PF64(0x18), PF64(0x20), PF64(0x28), opt);
+	}
+	case 0x20: return IOHIDEventCreateForceEvent(a, ts, P32(0x10), PF64(0x14), P32(0x1c), PF64(0x20), opt);
+	case 0x23:   // the game controller: 16 doubles up down left right A B X Y L1 R1 L2 R2 LX LY RX RY, as 16.16
+		return IOHIDEventCreateGameControllerEvent(a, ts, 1, fixed16(PF64(0x10)), fixed16(PF64(0x18)), fixed16(PF64(0x20)),
+			fixed16(PF64(0x28)), fixed16(PF64(0x40)), fixed16(PF64(0x48)), fixed16(PF64(0x30)), fixed16(PF64(0x38)),
+			fixed16(PF64(0x70)), fixed16(PF64(0x78)), fixed16(PF64(0x80)), fixed16(PF64(0x88)), fixed16(PF64(0x50)),
+			fixed16(PF64(0x60)), fixed16(PF64(0x58)), fixed16(PF64(0x68)), opt);
+	case 0x7a41: {   // a pointer's button: mask, number, state
+		IOHIDEventRef e = IOHIDEventCreateButtonEvent(a, ts, P32(0x10), 0, 0);
+		IOHIDEventSetIntegerValue(e, 0x20001, P32(0x14));
+		IOHIDEventSetIntegerValue(e, 0x20004, P32(0x18));
+		return e;
+	}
+	}
+	return NULL;
 }
-static void wheel_out_touch(const char* phase, double x, double y) {
-	VService* was = cur_touch;
-	if (!strcmp(phase, "down")) wheel_touch_svc = cur_touch;
-	cur_touch = wheel_touch_svc ? wheel_touch_svc : &touch_svc;
-	send_touch(phase, x, y, 0);
-	cur_touch = was;
+
+// the target a payload names (Apple's IndigoHIDDataTarget)
+static uint32_t payload_target(const uint8_t* p) {
+	switch (P32(0)) {
+	case 1: return P32(0x10);
+	case 2: return P32(0x18);
+	case 0xb: return P32(0x4c);
+	case 0x7a41: return P32(0x1c);
+	default: return P32(0x2c);   // 6, 0x11
+	}
 }
-static void wheel_out_pointer_at(double x, double y) {
-	dispatch_event(&pointer_svc, IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), x, y, 0,
-		pointer_buttons, pointer_buttons, 1));
+
+static IOHIDEventSystemClientRef client;
+
+// which service takes the event of a message whose first payload is p (Apple's serviceForIndigoHIDData:), under mgr_mu.
+// NULL and *drop: nowhere (Apple's raises "unexpected target" there, which ends backboardd; here it is logged)
+static VService* service_for_payload(const uint8_t* p, bool* drop) {
+	const uint32_t type = P32(0);
+	*drop = false;
+#if P_TV
+	if (type == 1) return service_for(20);   // the remote's motion
+	const bool by_target = type == 2 || type == 6 || type == 0xb || type == 0x11;
+#else
+	const bool by_target = type == 1 || type == 2 || type == 6 || type == 0xb || type == 0x11;
+#endif
+	if (by_target) {
+		const uint32_t t = payload_target(p);
+		VService* s = service_for(t);
+		if (!s && t != 1) {
+			NSMutableArray* known = [NSMutableArray array];
+			for (NSNumber* k in all_services) [known addObject:[k stringValue]];
+			slog("Encountered HID event with unexpected target %u not in known targets: %s (dropped)", t,
+				[[known componentsJoinedByString:@" "] UTF8String]);
+			*drop = true;
+		}
+		return s;
+	}
+#if !P_WATCH
+	if (type == 0x23) return gamepad_svc;
+#endif
+	slog("Encountered HID event with unexpected type: %u", type);
+	return NULL;
 }
-static void wheel_out_scroll(int crown, int phase, double dx, double dy) {
-	VService* s = crown ? wheel_crown() : &pointer_svc;
-	if (!s->service) return;
-	IOHIDEventRef e = IOHIDEventCreateScrollEvent(kCFAllocatorDefault, mach_absolute_time(), dx, dy, 0, 0);
-	IOHIDEventSetPhase(e, (uint16_t)phase);
-	dispatch_event(s, e);
-	if (crown && phase == 2) slog("wheel: crown %.2f", dy);
+
+// an event from the host for a service dtuhidd took away brings it back (Apple's ensureServiceActiveForIndigoHIDData:)
+static void ensure_active(const uint8_t* p, VService* s) {
+	const uint32_t type = P32(0);
+	if (!(type == 2 || type == 6 || type == 0xb || type == 0x11) || !s) return;
+	bool reconnect = false;
+	if (s == keyboard_svc) { got_keyboard = true; reconnect = !s->connected; }
+	if (s == buttons_svc) { got_buttons = true; reconnect = !s->connected; }
+	if (s == builtin_digitizer) { got_digitizer = true; reconnect = !s->connected; }
+	if (reconnect) {
+		slog("Connecting dtuhidd-suppressed service due to IndigoHID event: %s", [s->ident UTF8String]);
+		service_connect(s);
+	}
 }
-static void wheel_out_key(unsigned u) {
-	char k[32];
-	snprintf(k, sizeof(k), "key down %u", u); handle_line(k, NULL);
-	snprintf(k, sizeof(k), "key up %u", u); handle_line(k, NULL);
+
+static void handle_message(uint8_t* m, size_t size) {
+	if (size < 0x20) return;
+	const uint32_t psize = *(uint32_t*)(m + 0x18);
+	const unsigned count = m[0x1c];
+	uint8_t* p0 = m + 0x20;
+	if (psize < 0x10 || 0x20 + (size_t)psize * count > size || !count) { slog("short message (%zu bytes)", size); return; }
+	if (*(uint32_t*)p0 == 0x7fff0001) {   // a service operation
+		const uint32_t op = *(uint32_t*)(p0 + 0x10), target = *(uint32_t*)(p0 + 0x20);
+		pthread_mutex_lock(&mgr_mu);
+		switch (op) {
+		case 1: {
+			if (!(target & 0x40000000)) slog("Invalid target_id, expected the ScreenID mask bit (0x%x)", target);
+			char uid[65] = { 0 };
+			memcpy(uid, p0 + 0x25, 64);
+			if (strnlen((char*)p0 + 0x25, 64) >= 64) slog("display UID too long");
+			NSString* u = @(uid);
+			if (u.length) create_digitizer(target, u, p0[0x24] != 0); else slog("touchscreen 0x%x without a display UID", target);
+			break;
+		}
+		case 2:
+			if (!(target & 0x40000000)) slog("Invalid target_id, expected the ScreenID mask bit (0x%x)", target);
+			remove_service_at(target);
+			break;
+		case 3: slog("Creating trackpad service with ID %u", target); create_pointer(target, true); break;
+		case 4: slog("Removing trackpad service with ID %u", target); remove_service_at(target); break;
+		case 5: slog("Creating mouse service with ID %u", target); create_pointer(target, false); break;
+		case 6: slog("Removing mouse service with ID %u", target); remove_service_at(target); break;
+#if !P_TV && !P_WATCH
+		case 7: create_carplay(target, p0[0x24] != 0); break;
+		case 8: remove_service_at(target); break;
+#endif
+		}
+		pthread_mutex_unlock(&mgr_mu);
+		return;
+	}
+	// the event: the first payload's, its children the others' (each appended to the payload its +0x90 names, -1 the
+	// top); a trackpad's touch frames go as children of a pointer event made of its pointer payload
+	IOHIDEventRef top;
+	unsigned first;
+	IOHIDEventRef slot[256] = { NULL };
+	if (*(uint32_t*)p0 == 0xb && *(uint32_t*)(p0 + 0x4c) == 0x35) {
+		const uint8_t* ptr = NULL;
+		for (unsigned i = 0; i < count; i++) if (*(uint32_t*)(p0 + i * psize) == 0x11) ptr = p0 + i * psize;
+		double dx = 0, dy = 0, dz = 0; uint32_t b = 0;
+		if (ptr) { memcpy(&dx, ptr + 0x10, 8); memcpy(&dy, ptr + 0x18, 8); memcpy(&dz, ptr + 0x20, 8); b = *(uint32_t*)(ptr + 0x28); }
+		top = IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), dx, dy, dz, b, b, 0);
+		first = 0;
+	} else {
+		top = event_from(p0);
+		first = 1;
+	}
+	if (!top) return;
+	slot[0] = top;
+	for (unsigned i = first; i < count; i++) {
+		uint8_t* p = p0 + i * psize;
+		IOHIDEventRef e = event_from(p);
+		if (!e) { slot[i] = NULL; continue; }
+		if (IOHIDEventGetType(e) == 6 && (IOHIDEventGetEventFlags(e) & 0x10000)) { slot[i] = NULL; CFRelease(e); continue; }
+		slot[i] = e;
+		IOHIDEventRef parent = top;
+		if (psize >= 0x91 && (int8_t)p[0x90] != -1) parent = slot[(uint8_t)p[0x90]];
+		if (parent) IOHIDEventAppendEvent(parent, e, 0);
+		CFRelease(e);
+	}
+	pthread_mutex_lock(&mgr_mu);
+	bool drop;
+	VService* s = service_for_payload(p0, &drop);
+	if (s) {
+		ensure_active(p0, s);
+		if (s->connected) _IOHIDServiceDispatchEvent(s->service, top);
+		else slog("event for the disconnected %s dropped", [s->ident UTF8String]);
+	} else if (!drop && client) IOHIDEventSystemClientDispatchEvent(client, top);
+	pthread_mutex_unlock(&mgr_mu);
+	CFRelease(top);
 }
-static void wheel_log(const char* line) { slog("bad wheel command: %s", line); }
-static pthread_cond_t wheel_cv = PTHREAD_COND_INITIALIZER;
-static void* wheel_thread(void* arg) {
-	(void)arg;
-	pthread_mutex_lock(&cmd_mu);
+
+// ---- the port host/indigohid sends to: registered at IndigoHIDRegistrationPort, read by its own thread (one message
+// at a time, in order, as Apple's serial queue)
+static mach_port_t hid_port;
+static void* receive_thread(void* arg) {
+	size_t cap = 0x1000;
+	uint8_t* buf = malloc(cap + 0x100);
 	for (;;) {
-		if (wh.mode == WM_NONE) { pthread_cond_wait(&wheel_cv, &cmd_mu); continue; }
-		const uint64_t t = now_ns();
-		if (t < wh.next_ns) {
-			const uint64_t d = wh.next_ns - t;
-			struct timespec ts = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) };
-			pthread_cond_timedwait_relative_np(&wheel_cv, &cmd_mu, &ts);
+		mach_msg_header_t* h = (mach_msg_header_t*)buf;
+		memset(h, 0, sizeof *h);
+		kern_return_t kr = sh_mach_msg(h, MACH_RCV_MSG | MACH_RCV_LARGE, 0, (mach_msg_size_t)cap, hid_port, 0, MACH_PORT_NULL);
+		if (kr == MACH_RCV_TOO_LARGE) {
+			cap = h->msgh_size + 0x100;
+			buf = realloc(buf, cap + 0x100);
 			continue;
 		}
-		wheel_tick();
+		if (kr) { slog("Failed to retrieve HID event.  Result = 0x%08x.", kr); usleep(100000); continue; }
+		@autoreleasepool { handle_message(buf, h->msgh_size); }
+		sh_mach_msg_destroy(h);
 	}
 	return NULL;
 }
-static void wheel_line(const char* line) {
-	static bool started;
-	if (!started) { started = true; pthread_t th; pthread_create(&th, NULL, wheel_thread, NULL); pthread_detach(th); }
-	note_input();
-	if (wheel_command(line)) pthread_cond_signal(&wheel_cv);
-}
 
-static void handle_line(char* line, Client* cl) {
-	unsigned scr;
-	if (handle_inputs2(line)) return;
-	int skip = 0;
-	if (line[0] == '@' && sscanf(line, "@%u %n", &scr, &skip) == 1 && skip > 0) {   // Models 2: another display's touch
-		if (scr != 1 && (!inner_touch_svc.service || scr != inner_display_id)) { slog("no touchscreen for display %u", scr); return; }
-		cur_touch = scr == 1 ? &touch_svc : &inner_touch_svc;
-		handle_line(line + skip, cl);
-		cur_touch = &touch_svc;
-		return;
-	}
-	if (!strncmp(line, "wheel ", 6)) { wheel_line(line); return; }
-	// a touch of the viewer's own (a click on the screen) ends a wheel's finger first
-	if (wh.mode == WM_FINGER && (!strncmp(line, "touch ", 6) || !strncmp(line, "touch2 ", 7))) wheel_lift();
-	double deg;
-	int ms = 600;
-	if (!strcmp(line, "fold") || !strcmp(line, "unfold") || sscanf(line, "hinge %lf %d", &deg, &ms) >= 1) {
-		if (!hinge_svc.service) { slog("no hinge on this device: %s", line); return; }
-		double to = !strcmp(line, "fold") ? 0 : !strcmp(line, "unfold") ? 180 : deg < 0 ? 0 : deg > 180 ? 180 : deg;
-		// a hinge moving as a hand opens it: 100 Hz reports (the ReportInterval CoreMotion sets) over <ms> with the
-		// velocity, phase Began / Changed / Ended (IOHIDEventPhase 1 / 2 / 4); the device state follows the angle.
-		// At least a report per degree, so every whole degree on the way is seen (the relay takes whole degrees):
-		// a fast move reports faster than 100 Hz rather than skipping angles.
-		double from = hinge_deg;
-		if (ms < 0) ms = 0;
-		int steps = ms > 0 ? (ms + 9) / 10 : 0;
-		int per_deg = (int)ceil(fabs(to - from));
-		if (ms > 0 && per_deg > steps) steps = per_deg;
-		useconds_t step_us = steps > 0 ? (useconds_t)(ms * 1000 / steps) : 0;
-		slog("hinge %.1f -> %.1f in %d ms", from, to, ms);
-		avp_send_pose();   // the relay's other inputs (it may have started after the last command)
-		hinge_moving = 1;
-		// a newer hinge command supersedes this move: the lock is let go between steps, so commands that follow each
-		// other quickly (a slider dragged: one every 40 ms) ran interleaved and the move that finished last, not the
-		// one sent last, set the angle (a drag ended back where it started). The older move stops where it is.
-		static unsigned hinge_gen;
-		unsigned my_gen = ++hinge_gen;
-		for (int i = 1; i <= steps; i++) {
-			hinge_deg = from + (to - from) * i / steps;
-			hinge_vel = ms > 0 ? (to - from) * 1000.0 / ms : 0;
-			hinge_phase = i == 1 ? 1 : 2;
-			dispatch_event(&hinge_svc, hinge_event());
-			avp_send_angle(hinge_deg);   // as Simulator's hinge slider while it is dragged
-			if (i == 1) post_device_state(hinge_deg);
-			pthread_mutex_unlock(&cmd_mu);
-			usleep(step_us);
-			pthread_mutex_lock(&cmd_mu);
-			if (my_gen != hinge_gen) return;
-		}
-		hinge_moving = 0;
-		hinge_deg = to; hinge_vel = 0; hinge_phase = 4;
-		dispatch_event(&hinge_svc, hinge_event());
-		avp_send_angle(to);
-		hinge_phase = 2;
-		post_device_state(hinge_deg);
-		return;
-	}
-	char a[16] = "", b[16] = "";
-	double x = 0, y = 0;
-	double x2 = 0, y2 = 0;
-	if (!strncmp(line, "touch", 5) || !strncmp(line, "key ", 4) || !strncmp(line, "button ", 7)) note_input();
-	if (sscanf(line, "touch2 %15s %lf %lf %lf %lf", a, &x, &y, &x2, &y2) == 5) { send_touch2(a, x, y, x2, y2); return; }
-	if (!paloma_svc.service && sscanf(line, "touch %15s %lf %lf %15s", a, &x, &y, b) >= 3) {   // visionOS: look and pinch, below
-		static const char* edges[5] = { "none", "top", "left", "bottom", "right" };
-		int edge = 0;
-		for (int i = 1; i < 5; i++) if (!strcmp(b, edges[i])) edge = i;
-		send_touch(a, x, y, edge);
-		return;
-	}
-	unsigned usage, kpage = 7;
-	if (sscanf(line, "key %15s %i %i", a, &usage, &kpage) >= 2) {
-		// x86Sim arm64: the keyboard service is attached at the first key command (see initUsingHIDService).
-		// Speed 31 held this client's keys for a fixed 1.5 s after every attach (keys 300 ms after the first were
-		// lost or scrambled). Input: host keyboard latency (kblat.py) found the attach itself is ready in ~0.1 s
-		// (backboardd sets the service's properties within 110 ms) and a burst typed 0 ms after it lands whole; what
-		// scrambles keys is a field still taking focus: keys typed < ~0.7 s after the tap that focused it land
-		// reordered ("settingsifi") whether or not the keyboard was attached just then. So: a short attach settle
-		// (SIMHID_KB_SETTLE_MS, default 150) and a focus guard: a key within SIMHID_KB_TOUCH_GUARD_MS (default 1000)
-		// of the last touch lift waits for the rest of it. Every other key goes out at once (was: the first burst
-		// after each attach, i.e. after every 5 min pause in the launcher, came 1.2-1.5 s late).
-		// The wait does not hold cmd_mu (the caller's lock is dropped around it): touches and keys of other clients
-		// and the idle thread go on. This client's later lines queue in the socket, in order.
-		int64_t wait_ns = 0;
-		if (!keyboard_svc.service && hid_system) {
-			add_service(hid_system, &keyboard_svc);
-			const char* ms = getenv("SIMHID_KB_SETTLE_MS");
-			wait_ns = (int64_t)(cl && cl->kb_settle_ms >= 0 ? cl->kb_settle_ms : ms && *ms ? atoi(ms) : 150) * 1000000;
-			// r2: the first attach of a boot needs longer. UIKit's switch into hardware-keyboard mode is cold then (its
-			// code not yet translated in the processes involved): Shift + h e l l o typed 150 ms after it came out as
-			// "HELLO WORLD" (from the browser view and from a plain simhid client alike), 500 ms and 1000 ms
-			// after it as typed; every later attach in the boot, also the first one in another app, typed right at
-			// 150 ms. SIMHID_KB_FIRST_SETTLE_MS (default 800) for that first one, a client's kbsettle still wins.
-			static int attaches;
-			if (!attaches++ && !(cl && cl->kb_settle_ms >= 0)) {
-				const char* f = getenv("SIMHID_KB_FIRST_SETTLE_MS");
-				const int64_t first = (int64_t)(f && *f ? atoi(f) : 800) * 1000000;
-				if (first > wait_ns) wait_ns = first;
-			}
-		}
-		{
-			static int64_t guard = -1;
-			if (guard < 0) { const char* g = getenv("SIMHID_KB_TOUCH_GUARD_MS"); guard = (int64_t)(g && *g ? atoi(g) : 1000) * 1000000; }
-			const int64_t since = touch_up_ns ? (int64_t)(now_ns() - touch_up_ns) : INT64_MAX;
-			if (guard - since > wait_ns) wait_ns = guard - since;
-		}
-		if (wait_ns > 0) {
-			// kb_last_ns / kb_down first so the idle thread cannot detach the service meanwhile
-			kb_last_ns = now_ns(); kb_down++;
-			pthread_mutex_unlock(&cmd_mu);
-			usleep((useconds_t)(wait_ns / 1000));
-			pthread_mutex_lock(&cmd_mu);
-			kb_down--;
-			slog("key held %lld ms (attach settle / focus guard)", (long long)(wait_ns / 1000000));
-		}
-		kb_last_ns = now_ns();
-		kb_idle_ns = cl ? cl->kb_idle_ns : 0;
-		kb_down += !strcmp(a, "down") ? 1 : -1;
-		if (kb_down < 0) kb_down = 0;
-		pthread_cond_signal(&kb_cv);
-		// a page after the usage: another page's key on the keyboard (12 0x1ae: the on-screen keyboard key, softkb)
-		send_key(&keyboard_svc, kpage, usage, !strcmp(a, "down"));
-		return;
-	}
-	int secs;
-	if (sscanf(line, "kbsettle %d", &secs) == 1) {
-		if (cl) cl->kb_settle_ms = secs;
-		slog("client fd=%d kbsettle %d", cl ? cl->fd : -1, secs);
-		return;
-	}
-	if (sscanf(line, "kbidle %d", &secs) == 1) {
-		// <= 0: never detach after this client's keys (like SIMHID_KB_IDLE_S=0)
-		if (cl) cl->kb_idle_ns = secs > 0 ? (uint64_t)secs * 1000000000ull : ~0ull;
-		slog("client fd=%d kbidle %d", cl ? cl->fd : -1, secs);
-		return;
-	}
-	if (paloma_svc.service && !strncmp(line, "touch ", 6)) {
-		// Platforms 2: on visionOS a touch is look and pinch (the launcher, MCP and scripts send touches): down looks at
-		// the point and pinches, moves drag the pinching hand by the touch's travel (scrolling and dragging), up lets go
-		double x, y; char ph[16];
-		if (sscanf(line, "touch %15s %lf %lf", ph, &x, &y) == 3) {
-			static float d0[3];
-			static double x0, y0;
-			static const float o0[3] = { 0, 0, 0 };
-			if (!strcmp(ph, "down")) {
-				display_dir(x, y, d0); x0 = x; y0 = y;
-				for (int i = 0; i < 3; i++) { paloma_send(o0, d0, 1, 0, 0, 0, 0); usleep(16000); }
-				paloma_send_hand(o0, d0, 1, 0, 0);
-			} else if (!strcmp(ph, "move")) {
-				// about half a metre of hand travel across the whole display
-				paloma_send_hand(o0, d0, 1, (float)((x - x0) * 0.5), (float)((y0 - y) * 0.3));
-			} else {
-				paloma_send_hand(o0, d0, 0, (float)((x - x0) * 0.5), (float)((y0 - y) * 0.3));
-				usleep(16000);
-				paloma_send(o0, d0, 1, 0, 0, 0, 0);
-			}
-			note_input();
-			return;
-		}
-	}
-	{   // tap x y | hover x y | pinch down|up x y (Platforms 2: visionOS look and pinch at a display point)
-		double x, y; char ph[8] = "";
-		int t = sscanf(line, "tap %lf %lf", &x, &y) == 2 ? 1 : sscanf(line, "hover %lf %lf", &x, &y) == 2 ? 2
-			: sscanf(line, "pinch %7s %lf %lf", ph, &x, &y) == 3 ? 3 : 0;
-		if (t) {
-			if (!paloma_svc.service) { slog("no natural input on this device: %s", line); return; }
-			static const float o0[3] = { 0, 0, 0 };
-			float d[3];
-			display_dir(x, y, d);
-			if (t == 1) {
-				for (int i = 0; i < 4; i++) { paloma_send(o0, d, 1, 0, 0, 0, 0); usleep(16000); }
-				for (int i = 0; i < 5; i++) { paloma_send(o0, d, 1, 0, 1, 0, 0); usleep(16000); }
-				for (int i = 0; i < 4; i++) { paloma_send(o0, d, 1, 0, 0, 0, 0); usleep(16000); }
-			} else if (t == 2) {
-				paloma_send(o0, d, 1, 0, 0, 0, 0);
-			} else {
-				paloma_send(o0, d, 1, 0, !strcmp(ph, "down") || !strcmp(ph, "move"), 0, 0);
-			}
-			if (t != 2) slog("%s (%.3f,%.3f) -> dir (%.3f %.3f) proj %d", t == 1 ? "tap" : "pinch", x, y, d[0], d[1], have_proj);
-			note_input();
-			return;
-		}
-	}
-	if (!strncmp(line, "gaze ", 5)) {   // gaze ox oy oz dx dy dz [hands pinchL pinchR phaseL phaseR]
-		if (!paloma_svc.service) { slog("no natural input on this device: %s", line); return; }
-		float o3[3], d3[3]; int hands = 0, pl = 0, pr = 0, phl = 0, phr = 0;
-		int nf = sscanf(line, "gaze %f %f %f %f %f %f %d %d %d %d %d", &o3[0], &o3[1], &o3[2], &d3[0], &d3[1], &d3[2], &hands, &pl, &pr, &phl, &phr);
-		if (nf < 6) { slog("bad gaze command: %s", line); return; }
-		paloma_send(o3, d3, hands, pl, pr, (uint16_t)phl, (uint16_t)phr);
-		slog("gaze (%.3f %.3f %.3f) -> (%.3f %.3f %.3f) hands %d pinch %d/%d", o3[0], o3[1], o3[2], d3[0], d3[1], d3[2], hands, pl, pr);
-		note_input();
-		return;
-	}
-	if (!strcmp(line, "trackpad on") || !strcmp(line, "trackpad off")) {
-		// Inputs 2: an iPad's trackpad, as Apple's "Simulate Trackpad" adds it (IndigoHIDMessageToCreatePointerService,
-		// target 0x35; read with a probe after that message): Digitizer Touch Pad with the Apple vendor and mouse usages,
-		// not built in. iPadOS then shows Settings > General > Trackpad. Not driven: Apple's simulator gets trackpad
-		// gestures from the Mac's own trackpad events, and none of the ones built here (scroll / scale / rotation /
-		// dock-swipe events, alone or as children of finger frames; the same through Apple's Indigo trackpad message)
-		// moved anything in Apple's iPad simulator or here. Pinch / two-finger pan / edge swipes are touch gestures.
-		const char* model = getenv("SIMULATOR_MODEL_IDENTIFIER");
-		const bool on = !strcmp(line, "trackpad on");
-		if (on && !trackpad_svc.service && platform == P_IOS && model && !strncmp(model, "iPad", 4) && hid_system) {
-			trackpad_svc = (VService){ "trackpad", 0x7863000000000010ull, (CFDictionaryRef)[@{
-				@"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @13, @"DeviceUsage": @12 }, @{ @"DeviceUsagePage": @0xff00, @"DeviceUsage": @1 },
-					@{ @"DeviceUsagePage": @0xff00, @"DeviceUsage": @12 }, @{ @"DeviceUsagePage": @1, @"DeviceUsage": @1 },
-					@{ @"DeviceUsagePage": @1, @"DeviceUsage": @2 }, @{ @"DeviceUsagePage": @13, @"DeviceUsage": @5 } ],
-				@"PrimaryUsagePage": @13, @"PrimaryUsage": @12, @"Built-In": @NO } retain] };
-			add_service(hid_system, &trackpad_svc);
-		} else if (!on && trackpad_svc.service && hid_system) {
-			_IOHIDEventSystemRemoveService(hid_system, trackpad_svc.service);
-			_IOHIDServiceTerminate(trackpad_svc.service);
-			CFRelease(trackpad_svc.service);
-			trackpad_svc.service = NULL;
-			slog("trackpad removed");
-		} else if (on && !trackpad_svc.service) slog("no trackpad on this device");
-		return;
-	}
-	if (!strncmp(line, "pointer ", 8)) {
-		// Inputs 2: an iPad's mouse, as Apple's simulator adds it when the host captures its pointer
-		// (IndigoHIDMessageToCreateMouseService, target 0x36: GenericDesktop Mouse with the Pointer usage too, not built in;
-		// read with a probe after that message). Added at the first pointer command;
-		// iPadOS then draws its pointer. "pointer remove" takes it away again (IndigoHIDMessageToRemovePointerService).
-		const char* model = getenv("SIMULATOR_MODEL_IDENTIFIER");
-		if (!strcmp(line, "pointer remove")) {
-			if (platform == P_IOS && pointer_svc.service && hid_system) {
-				_IOHIDEventSystemRemoveService(hid_system, pointer_svc.service);
-				_IOHIDServiceTerminate(pointer_svc.service);
-				CFRelease(pointer_svc.service);
-				pointer_svc.service = NULL;
-				slog("mouse removed");
-			}
-			return;
-		}
-		if (!pointer_svc.service && platform == P_IOS && model && !strncmp(model, "iPad", 4) && hid_system) {
-			pointer_svc = (VService){ "mouse", 0x786300000000000full, (CFDictionaryRef)[@{
-				@"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @1, @"DeviceUsage": @1 }, @{ @"DeviceUsagePage": @1, @"DeviceUsage": @2 } ],
-				@"PrimaryUsagePage": @1, @"PrimaryUsage": @2, @"Built-In": @NO } retain] };
-			add_service(hid_system, &pointer_svc);
-		}
-		if (!pointer_svc.service) { slog("no pointer on this device: %s", line); return; }
-		double dx = 0, dy = 0;
-		uint32_t old = pointer_buttons;
-		if (sscanf(line, "pointer at %lf %lf", &dx, &dy) == 2) {
-			// Inputs 2: the pointer put at a point of the display (normalized 0..1, the panel's own orientation): the pointer
-			// event with kIOHIDEventOptionIsAbsolute (bit 0), which backboardd takes as a position, without the speed-up it
-			// gives relative moves (one +300 moved the iPad's pointer 450 points, 30 moves of 10 305). The launcher's pointer
-			// capture uses it so the pointer stays under the host's cursor.
-			dispatch_event(&pointer_svc, IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), dx, dy, 0,
-				pointer_buttons, pointer_buttons, 1));
-			note_input();
-			return;
-		}
-		if (sscanf(line, "pointer scroll %lf %lf", &dx, &dy) == 2) {
-			// the wheel / two-finger scroll: Apple's SimulatorHID makes a scroll event with the host event's phase (and
-			// momentum); a UIKit scroll view follows only a phased one: Began, the deltas in a few Changed, Ended
-			static const uint16_t ph[5] = { 1, 2, 2, 2, 4 };
-			for (int i = 0; i < 5; i++) {
-				const double f = ph[i] == 2 ? 1.0 / 3 : 0;
-				IOHIDEventRef e = IOHIDEventCreateScrollEvent(kCFAllocatorDefault, mach_absolute_time(), dx * f, dy * f, 0, 0);
-				IOHIDEventSetPhase(e, ph[i]);
-				dispatch_event(&pointer_svc, e);
-				pthread_mutex_unlock(&cmd_mu); usleep(16000); pthread_mutex_lock(&cmd_mu);
-			}
-			note_input();
-			return;
-		}
-		if (sscanf(line, "pointer move %lf %lf", &dx, &dy) == 2) {
-		} else if (sscanf(line, "pointer button %15s", a) == 1) {
-			pointer_buttons = !strcmp(a, "down") ? 1 : 0;
-		} else if (!strcmp(line, "pointer click")) {
-			dispatch_event(&pointer_svc, IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), 0, 0, 0, 1, 0, 0));
-			usleep(60000);
-			dispatch_event(&pointer_svc, IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), 0, 0, 0, 0, 1, 0));
-			pointer_buttons = 0;
-			slog("pointer click");
-			note_input();
-			return;
-		} else { slog("bad pointer command: %s", line); return; }
-		dispatch_event(&pointer_svc, IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), dx, dy, 0,
-			pointer_buttons, old, 0));
-		note_input();
-		return;
-	}
-	double delta;
-	int nf = sscanf(line, "crown %lf %15s", &delta, a);
-	if (nf >= 1) {
-		// Inputs 2: a Vision Pro's crown is the Dial service (IndigoHIDMessageForDigitalDialEvent: the same scroll event)
-		VService* cs = crown_svc.service ? &crown_svc : &dial_svc;
-		if (!cs->service) { slog("no digital crown on this device: %s", line); return; }
-		note_input();
-		const char axis = nf == 2 ? a[0] : 'y';
-		dispatch_event(cs, IOHIDEventCreateScrollEvent(kCFAllocatorDefault, mach_absolute_time(),
-			axis == 'x' ? delta : 0, axis == 'y' ? delta : 0, axis == 'z' ? delta : 0, 0));
-		slog("crown %.2f (%c)", delta, axis);
-		return;
-	}
-	unsigned page;
-	if (sscanf(line, "usage %i %i %15s", &page, &usage, a) == 3) {   // Platforms 1: any page/usage on the buttons service
-		note_input();
-		send_key(&buttons_svc, page, usage, !strcmp(a, "down"));
-		slog("usage 0x%x/0x%x %s", page, usage, a);
-		return;
-	}
-	if (sscanf(line, "button %15s %15s", a, b) == 2) {
-		bool down = !strcmp(b, "down");
-		// consumer page: 0x40 menu (home), 0x30 power (lock), 0xe9/0xea volume.
-		// Platforms 1: on tvOS "menu" is the Siri Remote's Back: 0x46 (Menu Escape) goes back one level, as the
-		// keyboard's Escape does; 0x40 (Menu) closed the app from any depth. 0x60 is its TV button (PineBoard's home;
-		// found by trying usages, see SIMHID.md), 0xcd play / pause. On a watch 0x40 is the crown's press.
-		// Inputs 2: the table is button_usage (Apple's usages per platform)
-		uint32_t u = button_usage(a);
-		if (u) { send_key(&buttons_svc, u >> 16, u & 0xffff, down); slog("button %s %s (0x%x/0x%x)", a, b, u >> 16, u & 0xffff); }
-		else slog("unknown button on this device: %s", a);
-		return;
-	}
-	if (*line) slog("unknown command: %s", line);
-}
-
-static void* client_thread(void* arg) {
-	int fd = (int)(intptr_t)arg;
-	Client cl = { fd, 0, -1 };
-	slog("client_thread fd=%d", fd);
-	char buf[4096];
-	size_t n = 0;
-	for (;;) {
-		ssize_t r = read(fd, buf + n, sizeof(buf) - 1 - n);
-		if (r <= 0) break;
-		n += r;
-		buf[n] = 0;
-		char* start = buf;
-		char* nl;
-		while ((nl = strchr(start, '\n'))) {
-			*nl = 0;
-			if (nl > start && nl[-1] == '\r') nl[-1] = 0;
-			if (!strcmp(start, "ping")) {
-				// readiness probe (the boot watch, phones_list, the pool; core health.rs), answered at once outside
-				// cmd_mu as host/indigohid does: this SimulatorHID is backboardd's, so its services are there once
-				// the socket listens
-				static const char pong[] = "pong hid=1\n";
-				if (write(fd, pong, sizeof pong - 1) != (ssize_t)(sizeof pong - 1)) slog("ping: reply not written: errno %d", errno);
-				start = nl + 1;
-				continue;
-			}
-			pthread_mutex_lock(&cmd_mu);
-			handle_line(start, &cl);
-			pthread_mutex_unlock(&cmd_mu);
-			start = nl + 1;
-		}
-		n = strlen(start);
-		memmove(buf, start, n);
-		if (n >= sizeof(buf) - 1) n = 0;
-	}
-	slog("client_thread fd=%d done", fd);
-	close(fd);
-	return NULL;
-}
-
-// A socket path that does not fit sockaddr_un.sun_path (104 bytes on Darwin; the Linux path plus Darling's
-// /Volumes/SystemRoot, e.g. a long home or device name) used to be cut short by strlcpy: unlink removed the real path,
-// bind made a truncated sibling, and the next boot failed with EADDRINUSE. Such a socket now lives next to the phone's
-// frame ring (SIMFB_RING's directory, /run/user/<uid>), named after the phone, and the expected path becomes a symlink
-// to its Linux path: the clients (simview, simtouch, the launcher) are on Linux, nothing in the guest connects.
-// Reported with a fix by Prathamesh913 (x86sim/x86sim#1).
-static const char kSystemRoot[] = "/Volumes/SystemRoot";
-
-static bool short_socket(const char* path, char* out, size_t n) {
-	char dir[256];
-	const char* ring = getenv("SIMFB_RING");
-	const char* slash = ring ? strrchr(ring, '/') : NULL;
-	if (slash && strncmp(ring, kSystemRoot, sizeof(kSystemRoot) - 1) == 0)
-		snprintf(dir, sizeof(dir), "%.*s", (int)(slash - ring), ring);
-	else
-		snprintf(dir, sizeof(dir), "%s/run/user/%u", kSystemRoot, (unsigned)getuid());
-	const char* udid = getenv("SIMULATOR_UDID");
-	uint64_t h = 1469598103934665603ull;  // FNV-1a of the path, for a phone without a UDID
-	for (const char* p = path; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ull;
-	int w = udid && *udid ? snprintf(out, n, "%s/x86sim-simhid-%s.sock", dir, udid)
-	                      : snprintf(out, n, "%s/x86sim-simhid-%016llx.sock", dir, (unsigned long long)h);
-	return w > 0 && (size_t)w < n;
-}
-
-static void* listen_thread(void* arg) {
-	char path[256], bound[256];
-	struct sockaddr_un a = { 0 };
-	const char* env = getenv("SIMHID_SOCKET");
-	const char* dir = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY") ?: getenv("HOME") ?: "/tmp";
-	if (env) snprintf(path, sizeof(path), "%s", env); else snprintf(path, sizeof(path), "%s/simhid.sock", dir);
-	bool linked = strlen(path) >= sizeof(a.sun_path);
-	if (linked && !short_socket(path, bound, sizeof(a.sun_path))) {
-		slog("cannot listen on %s: path too long (%zu bytes) and no short path fits", path, strlen(path));
-		return NULL;
-	}
-	if (!linked) snprintf(bound, sizeof(bound), "%s", path);
-	int s = socket(AF_UNIX, SOCK_STREAM, 0);
-	a.sun_family = AF_UNIX;
-	strlcpy(a.sun_path, bound, sizeof(a.sun_path));
-	unlink(bound);
-	if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(s, 8) != 0) {
-		slog("cannot listen on %s: errno %d", bound, errno);
-		return NULL;
-	}
-	if (linked) {
-		// the link names the Linux path; the guest's view of it (/Volumes/SystemRoot/...) means nothing to the clients
-		const char* target = strncmp(bound, kSystemRoot, sizeof(kSystemRoot) - 1) == 0 ? bound + sizeof(kSystemRoot) - 1 : bound;
-		unlink(path);
-		if (symlink(target, path) != 0) slog("cannot link %s -> %s: errno %d", path, target, errno);
-		slog("listening on %s (%s is too long for sun_path)", target, path);
-	} else {
-		slog("listening on %s", path);
-	}
-	for (;;) {
-		// x86Sim: Darling's accept() crashes with a NULL address (it converts the sockaddr back unconditionally)
-		struct sockaddr_un peer; socklen_t plen = sizeof(peer);
-		int c = accept(s, (struct sockaddr*)&peer, &plen);
-		if (c < 0) { if (errno == EINTR) continue; slog("accept: errno %d", errno); usleep(100000); continue; }
-		pthread_t t;
-		pthread_create(&t, NULL, client_thread, (void*)(intptr_t)c);
-		pthread_detach(t);
-	}
-	return NULL;
+static bool register_port(void) {
+	mach_port_t reg;
+	kern_return_t kr = bootstrap_look_up(bootstrap_port, "IndigoHIDRegistrationPort", &reg);
+	if (kr) { slog("IndigoHIDRegistrationPort: 0x%x (is host/indigohid's job there?)", kr); return false; }
+	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &hid_port)) { mach_port_deallocate(mach_task_self(), reg); return false; }
+	mach_msg_header_t h = { 0 };
+	h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND);
+	h.msgh_size = sizeof h;
+	h.msgh_remote_port = reg;
+	h.msgh_local_port = hid_port;
+	kr = sh_mach_msg(&h, MACH_SEND_MSG, sizeof h, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+	mach_port_deallocate(mach_task_self(), reg);
+	if (kr) { slog("registering at IndigoHIDRegistrationPort: 0x%x", kr); mach_port_mod_refs(mach_task_self(), hid_port, MACH_PORT_RIGHT_RECEIVE, -1); return false; }
+	return true;
 }
 
 @protocol SimulatorClientHIDSystemManager <NSObject>
@@ -1458,173 +780,28 @@ static void* listen_thread(void* arg) {
 @implementation SimHIDSystem
 - (instancetype)initUsingHIDService:(IOHIDEventSystemRef_)system error:(NSError**)error {
 	if (!(self = [super init])) return nil;
-	if (!system) { if (error) *error = [NSError errorWithDomain:@"SimHID" code:1 userInfo:nil]; [self release]; return nil; }
-	// displayUUID must match SFBDisplayGetDisplayUID ("x86Sim-main-display"): BKIOHIDService
-	// _setUpInitialProperties copies the HID property "displayUUID" into its ivar; without it,
-	// BKDisplayConvertCAScreenLocationToContext gets a null UUID and drops every touch.
-	touch_svc = (VService){ "touchscreen", 0x7863000000000001ull,
-		make_props(@"com.apple.SimulatorHID.ScreenTouchService.x86Sim-main-display", 0x0d, 0x04, @{
-			@"DisplayIntegrated": @YES,
-			@"SupportsInk": @NO,
-			@"displayUUID": @"x86Sim-main-display",
-		}) };
-	const char* model = getenv("SIMULATOR_MODEL_IDENTIFIER");
-	platform = !model ? P_IOS : !strncmp(model, "AppleTV", 7) ? P_TV : !strncmp(model, "Watch", 5) ? P_WATCH
-		: !strncmp(model, "RealityDevice", 13) ? P_XR : P_IOS;
-	// Inputs 2: the buttons service with the properties of Apple's per platform: "MainScreenButtonsService" (Telephony
-	// page, built in, authenticated; backboardd counts home presses for iPhone / Vision Pro), on an Apple TV the Siri
-	// Remote's buttons (no main-screen buttons there). Was: consumer page 1, Transport Virtual, vendor 0x5ac, everywhere.
-	NSDictionary* tel = @{ @"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @11, @"DeviceUsage": @1 } ],
-		@"PrimaryUsagePage": @11, @"PrimaryUsage": @1, @"Built-In": @YES, @"Authenticated": @YES };
-	NSDictionary* remote = @{ @"VendorID": @76, @"ProductID": @614, @"PhysicalDeviceUniqueID": @"DF45F209-BE9E-43D0-8B43-792D8E0A698B" };
-	NSMutableDictionary* bp = [NSMutableDictionary dictionaryWithDictionary:platform == P_TV ? remote : tel];
-	if (platform == P_TV)
-		[bp addEntriesFromDictionary:@{ @"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @12, @"DeviceUsage": @1 } ],
-			@"PrimaryUsagePage": @12, @"PrimaryUsage": @1 }];
-	else if (platform != P_WATCH) {
-		const bool xr = platform == P_XR;
-		[bp addEntriesFromDictionary:@{ @"PressCountTrackingEnabled": @(xr), @"PressCountUsagePairs": @[ @0xc0040 ],
-			@"PressCountDoublePressTimeout": @(xr ? 2000000 : 0), @"PressCountTriplePressTimeout": @(xr ? 2000000 : 0) }];
-	}
-	buttons_svc = (VService){ "buttons", 0x7863000000000002ull, (CFDictionaryRef)[bp retain] };
-	keyboard_svc = (VService){ "keyboard", 0x7863000000000003ull, make_props(@"x86Sim keyboard", 0x01, 0x06, nil) };
-	add_service(system, &touch_svc);
-	add_service(system, &buttons_svc);
-	{
-		if (platform == P_TV) {   // the Siri Remote's touch surface and motion, beside its buttons
-			NSMutableDictionary* d = [NSMutableDictionary dictionaryWithDictionary:remote];
-			[d addEntriesFromDictionary:@{ @"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @13, @"DeviceUsage": @5 },
-				@{ @"DeviceUsagePage": @13, @"DeviceUsage": @12 } ], @"PrimaryUsagePage": @13, @"PrimaryUsage": @5 }];
-			remote_digitizer_svc = (VService){ "remote-digitizer", 0x786300000000000bull, (CFDictionaryRef)[d retain] };
-			d = [NSMutableDictionary dictionaryWithDictionary:remote];
-			[d addEntriesFromDictionary:@{ @"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @0xff00, @"DeviceUsage": @0x10 } ],
-				@"PrimaryUsagePage": @0xff00, @"PrimaryUsage": @0x10 }];
-			remote_motion_svc = (VService){ "remote-motion", 0x786300000000000cull, (CFDictionaryRef)[d retain] };
-			add_service(system, &remote_digitizer_svc);
-			add_service(system, &remote_motion_svc);
-		}
-		if (platform == P_IOS || platform == P_XR) {
-			proximity_svc = (VService){ "proximity", 0x786300000000000dull, (CFDictionaryRef)[@{
-				@"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @0xff00, @"DeviceUsage": @8 } ],
-				@"PrimaryUsagePage": @0xff00, @"PrimaryUsage": @8, @"Built-In": @YES } retain] };
-			add_service(system, &proximity_svc);
-		}
-		if (platform == P_XR) {
-			dial_svc = (VService){ "dial", 0x786300000000000eull, (CFDictionaryRef)[@{
-				@"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @1, @"DeviceUsage": @0x37 } ],
-				@"PrimaryUsagePage": @1, @"PrimaryUsage": @0x37, @"Built-In": @YES } retain] };
-			add_service(system, &dial_svc);
-		}
-		if (platform == P_XR) {
-			pointer_svc = (VService){ "pointer", 0x7863000000000007ull,
-				make_props(@"x86Sim pointer", 0x01, 0x02, @{ @"Transport": @"Virtual-AssistiveTouch", @"Built-In": @NO }) };
-			add_service(system, &pointer_svc);
-			paloma_svc = (VService){ "paloma", 0x7863000000000008ull, make_props(@"x86Sim natural input", 0xff00, 0x6f, nil) };
-			add_service(system, &paloma_svc);
-			_dyld_register_func_for_add_image(hmd_hook);
-		}
-		// Inputs 2: Apple's iOS and visionOS SimulatorHID add the same game controller (not watchOS)
-		if (platform != P_WATCH) {
-			gamepad_svc = (VService){ "gamepad", 0x786300000000000aull, (CFDictionaryRef)[@{
-				@"DeviceUsagePairs": @[ @{ @"DeviceUsagePage": @1, @"DeviceUsage": @5 } ],
-				@"PrimaryUsagePage": @1, @"PrimaryUsage": @5,
-				@"PhysicalDeviceUniqueID": @"SimulatedGamepad", @"GameControllerType": @1, @"Product": @"Gamepad" } retain] };
-			add_service(system, &gamepad_svc);
-		}
-		if (platform == P_WATCH) {
-			crown_svc = (VService){ "crown", 0x7863000000000006ull,
-				make_props(@"com.apple.SimulatorHID.MainScreenDigitalCrownService", 0xff0b, 0x01, nil) };
-			add_service(system, &crown_svc);
-		}
-	}
-	// Models 2: the second integrated display of $SIMULATOR_CAPABILITIES (as host/simfb publishes it: SFB display
-	// <screenID>, UID x86Sim-display-<screenID>) gets its own touchscreen, and the device a hinge sensor
-	{
-		const char* cp = getenv("SIMULATOR_CAPABILITIES");
-		NSDictionary* caps = cp ? [NSDictionary dictionaryWithContentsOfFile:@(cp)] : nil;
-		NSArray* disps = [caps[@"capabilities"] isKindOfClass:[NSDictionary class]] ? caps[@"capabilities"][@"displays"] : caps[@"displays"];
-		int n = 0;
-		for (NSDictionary* d in [disps isKindOfClass:[NSArray class]] ? disps : @[]) {
-			if (![d isKindOfClass:[NSDictionary class]] || ![d[@"displayType"] isEqual:@"integrated"]) continue;
-			if (n++ == 1) inner_display_id = [d[@"screenID"] unsignedIntValue];
-		}
-		if (n >= 2 && inner_display_id) {
-			NSString* uid = [NSString stringWithFormat:@"x86Sim-display-%u", inner_display_id];
-			inner_touch_svc = (VService){ "touchscreen-inner", 0x7863000000000004ull,
-				make_props([@"com.apple.SimulatorHID.ScreenTouchService." stringByAppendingString:uid], 0x0d, 0x04, @{
-					@"DisplayIntegrated": @YES, @"SupportsInk": @NO, @"displayUUID": uid }) };
-			hinge_svc = (VService){ "hinge", 0x7863000000000005ull, make_props(@"x86Sim hinge", 0xff0c, 0x21, nil) };
-			const char* h = getenv("SIMHID_HINGE");
-			hinge_deg = h && *h ? atof(h) : 0;
-			add_service(system, &inner_touch_svc);
-			add_service(system, &hinge_svc);
-			write_hinge_file(hinge_deg);
-			avp_svc = (VService){ "avp", 0x7863000000000009ull, make_props(@"x86Sim AVP", 0xff61, 0x5b, nil) };
-			add_service(system, &avp_svc);
-			// the relay has no state until it gets all three inputs; locationd starts during the boot, after us:
-			// the boot pose a few times over its first two minutes
-			for (int i = 0; i < 6; i++)
-				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 + i * 20) * NSEC_PER_SEC),
-					dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-						pthread_mutex_lock(&cmd_mu);
-						avp_send_pose();
-						avp_send_angle(hinge_deg);
-						pthread_mutex_unlock(&cmd_mu);
-					});
-		}
-	}
-	// x86Sim arm64: an attached keyboard service puts UIKit in hardware-keyboard mode, so a text field never shows the
-	// software keyboard. Attach it only when the host first types (like Xcode's simulator does); SIMHID_KEYBOARD=1: at start.
+	static bool once;
+	if (!system || once) { if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil]; [self release]; return nil; }
+	once = true;
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	ns_to_ticks = 1.0 / ((double)tb.numer / (double)tb.denom);
 	hid_system = system;
-	// Keyboard: a hardware keyboard disconnected before (x86sim keyboard hardware disconnect) stays so across boots, as
-	// a device's setting in Apple's Simulator
-	{
-		int tok; uint64_t st = 0;
-		if (notify_register_check("GSEventHardwareKeyboardAttached", &tok) == NOTIFY_STATUS_OK) {
-			notify_get_state(tok, &st);
-			notify_cancel(tok);
-		}
-		slog("GSEventHardwareKeyboardAttached at start: %llu", (unsigned long long)st);
+	CFRetain(system);
+	pthread_mutex_lock(&mgr_mu);
+	manager_init();
+	pthread_mutex_unlock(&mgr_mu);
+	if (x86sim_hinge_wanted()) { x86sim_hinge_add(system); slog("hinge and relay services added (two integrated displays)"); }
+	if (!register_port()) {
+		if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ESRCH userInfo:nil];
+		[self release];
+		return nil;
 	}
-	hwkb_watch();
-	const int saved = hwkb_saved();
-	if (saved == 1) {
-		kb_pinned = true;
-		add_service(system, &keyboard_svc);
-		slog("keyboard attached (hardware keyboard connected)");
-	}
-	if (saved == 0) {
-		hwkb_set(false);
-		// again once the system is up (notifyd and UIKit's readers start after backboardd)
-		for (int i = 1; i <= 2; i++)
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 20 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-				pthread_mutex_lock(&cmd_mu);
-				if (!hwkb_on) hwkb_set(false);
-				pthread_mutex_unlock(&cmd_mu);
-			});
-	}
-	const char* kb = getenv("SIMHID_KEYBOARD");
-	if (kb && *kb == '1') {
-		if (!keyboard_svc.service) add_service(system, &keyboard_svc);
-	}
-	else {  // Speed 34: idle detach of an on-demand keyboard (SIMHID_KEYBOARD=1 keeps it attached)
-		const char* is = getenv("SIMHID_KB_IDLE_S");
-		const int idle = is && *is ? atoi(is) : 30;
-		// the thread also runs with SIMHID_KB_IDLE_S=0 (default "never"), so a client's kbidle still applies
-		kb_default_idle_ns = idle > 0 ? (uint64_t)idle * 1000000000ull : ~0ull;
-		pthread_t kt;
-		pthread_create(&kt, NULL, kb_idle_thread, NULL);
-		pthread_detach(kt);
-	}
+	client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
 	pthread_t t;
-	pthread_create(&t, NULL, listen_thread, NULL);
+	pthread_create(&t, NULL, receive_thread, NULL);
 	pthread_detach(t);
-	if (hinge_svc.service) {
-		pthread_t ht;
-		pthread_create(&ht, NULL, hinge_stream_thread, NULL);
-		pthread_detach(ht);
-	}
-	slog("SimHIDSystem ready");
+	slog("SimHIDSystem ready: registered at IndigoHIDRegistrationPort");
 	return self;
 }
 @end

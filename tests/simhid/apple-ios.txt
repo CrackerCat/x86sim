@@ -1,0 +1,289 @@
+add 1/5 id 0xacefade00000000 {PrimaryUsagePage: 1, PrimaryUsage: 5, DeviceUsagePairs: [{DeviceUsage: 5, DeviceUsagePage: 1}], Product: "Gamepad", PhysicalDeviceUniqueID: "SimulatedGamepad", GameControllerType: 1}
+add b/1 id 0xacefade00000001 {PrimaryUsagePage: 11, PrimaryUsage: 1, DeviceUsagePairs: [{DeviceUsage: 1, DeviceUsagePage: 11}], Built-In: true, Authenticated: true, PressCountTrackingEnabled: true, PressCountUsagePairs: [786496]}
+add 1/6 id 0xacefade00000002 {PrimaryUsagePage: 1, PrimaryUsage: 6, DeviceUsagePairs: [{DeviceUsage: 6, DeviceUsagePage: 1}]}
+add ff00/8 id 0xacefade00000003 {PrimaryUsagePage: 65280, PrimaryUsage: 8, DeviceUsagePairs: [{DeviceUsage: 8, DeviceUsagePage: 65280}], Built-In: true, Placement: 1}
+add ff00/72 id 0xacefade00000004 {PrimaryUsagePage: 65280, PrimaryUsage: 114, DeviceUsagePairs: [{DeviceUsage: 114, DeviceUsagePage: 65280}], Built-In: true}
+add ff00/71 id 0xacefade00000005 {PrimaryUsagePage: 65280, PrimaryUsage: 113, DeviceUsagePairs: [{DeviceUsage: 113, DeviceUsagePage: 65280}], Built-In: true}
+add ff00/6f id 0xacefade00000006 {PrimaryUsagePage: 65280, PrimaryUsage: 111, DeviceUsagePairs: [{DeviceUsage: 111, DeviceUsagePage: 65280}], Built-In: true}
+registered bits 0x1111 size 24 id 0
+== create-digitizers
+add d/4@x86Sim-main-display id 0xacefade00000007 {PrimaryUsagePage: 13, PrimaryUsage: 4, DeviceUsagePairs: [{DeviceUsage: 4, DeviceUsagePage: 13}], Built-In: true, DisplayIntegrated: true, displayUUID: "x86Sim-main-display"}
+== button_home_down
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=64 2=1 4=1)
+== button_home_up
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=64 4=1)
+== button_lock_down
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=48 2=1 4=1)
+== button_side_down
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=149 2=1 4=1)
+== button_volup_up
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=233 4=1)
+== key_a_down
+event 1/6 (type 3 ts 0 flags 0x1 0=7 1=4 2=1 4=1)
+== key_a_up
+event 1/6 (type 3 ts 0 flags 0x1 0=7 1=4 4=1)
+== key_lshift_down
+event 1/6 (type 3 ts 0 flags 0x1 0=7 1=225 2=1 4=1)
+== hid_siri_down
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=207 2=1 4=1)
+== hid_siri_up
+event b/1 (type 3 ts 0 flags 0x1 0=12 1=207 4=1)
+== scroll_mouse
+assert Encountered HID event with unexpected target 54 not in known targets: (
+client (type 6 ts 0 0=1/1.5 1=-2/-2.5 2=0/0.25)
+== crown
+assert Encountered HID event with unexpected target 52 not in known targets: (
+client (type 6 ts 0 flags 0x10 1=3/3.5)
+== dial
+assert Encountered HID event with unexpected target 200 not in known targets: (
+client (type 6 ts 0 flags 0x10 1=-1)
+== gesture_0
+assert Encountered HID event with unexpected target 70 not in known targets: (
+client (type 1 ts 0 flags 0x1 vendor ff00/10 v13 data 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)
+== gesture_1
+assert Encountered HID event with unexpected target 70 not in known targets: (
+client (type 1 ts 0 flags 0x1 vendor ff00/10 v13 data 01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)
+== mouse_create
+add 1/2 id 0xacefade00000008 {PrimaryUsagePage: 1, PrimaryUsage: 2, DeviceUsagePairs: [{DeviceUsage: 1, DeviceUsagePage: 1}, {DeviceUsage: 2, DeviceUsagePage: 1}], Built-In: false}
+== mouse_remove
+remove 1/2
+== pointer_create
+add d/c id 0xacefade00000009 {PrimaryUsagePage: 13, PrimaryUsage: 12, DeviceUsagePairs: [{DeviceUsage: 12, DeviceUsagePage: 13}, {DeviceUsage: 1, DeviceUsagePage: 65280}, {DeviceUsage: 12, DeviceUsagePage: 65280}, {DeviceUsage: 1, DeviceUsagePage: 1}, {DeviceUsage: 2, DeviceUsagePage: 1}, {DeviceUsage: 5, DeviceUsagePage: 13}], Built-In: false}
+== pointer_remove
+remove d/c
+== trackpad_move
+assert Encountered HID event with unexpected target 53 not in known targets: (
+client (type 17 (type 11 ts 0 flags 0x30003 0=0/0.3 1=0/0.4 4=3 5=4194306 6=1 7=4 8=1 9=1 17=1 18=1 19=1 20=5 21=5 22=1 31=2) (type 11 ts 0 flags 0x30001 0=0/0.3 1=0/0.4 4=2 5=2 6=2 7=4 8=1 9=1 12=90 17=1 18=1 19=1 20=5 21=5 31=2))
+== touch_down
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.25 1=0/0.75 4=2 5=4194306 6=1 7=3 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.25 1=0/0.75 4=2 5=1 6=2 7=3 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_drag
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.3 1=0/0.7 4=2 5=4194306 6=1 7=4 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=4 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.3 1=0/0.7 4=2 5=1 6=2 7=4 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_up
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.3 1=0/0.7 4=2 5=4194306 6=1 7=3 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.3 1=0/0.7 4=2 5=1 6=2 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_down_edge1
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=4194306 6=1 7=33816579 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=33816579 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=1 6=2 7=33816579 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_up_edge1
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 7=33816579 17=1 18=1 19=1 20=5 21=5 24=33816579 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 7=33816579 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_down_edge2
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=4194306 6=1 7=134479875 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=134479875 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=1 6=2 7=134479875 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_up_edge2
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 7=134479875 17=1 18=1 19=1 20=5 21=5 24=134479875 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 7=134479875 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_down_edge3
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=4194306 6=1 7=17039363 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=17039363 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=1 6=2 7=17039363 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_up_edge3
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 7=17039363 17=1 18=1 19=1 20=5 21=5 24=17039363 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 7=17039363 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_down_edge4
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=4194306 6=1 7=67371011 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=67371011 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=1 6=2 7=67371011 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_up_edge4
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 7=67371011 17=1 18=1 19=1 20=5 21=5 24=67371011 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 7=67371011 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_down_edge5
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=4194306 6=1 7=262147 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=262147 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.5 1=0/0.99 4=2 5=1 6=2 7=262147 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_up_edge5
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 7=262147 17=1 18=1 19=1 20=5 21=5 24=262147 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 7=262147 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch2_down
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.4 1=0/0.6 4=2 5=4194306 6=1 7=3 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.4 1=0/0.6 4=2 5=1 6=2 7=3 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2) (type 11 ts 0 flags 0xb0001 0=0/0.6 1=0/0.4 4=2 5=2 6=3 7=3 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch2_drag
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.35 1=0/0.65 4=2 5=4194306 6=1 7=4 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=4 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.35 1=0/0.65 4=2 5=1 6=2 7=4 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2) (type 11 ts 0 flags 0xb0001 0=0/0.65 1=0/0.35 4=2 5=2 6=3 7=4 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch2_drag_lift2
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.35 1=0/0.65 4=2 5=4194306 6=1 7=4 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=7 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.35 1=0/0.65 4=2 5=1 6=2 7=4 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2) (type 11 ts 0 flags 0x80001 0=0/0.65 1=0/0.35 4=2 5=2 6=3 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch2_up
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.35 1=0/0.65 4=2 5=4194306 6=1 7=3 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.35 1=0/0.65 4=2 5=1 6=2 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch2b_down
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0xb0001 0=0/0.4 1=0/0.6 4=2 5=4194306 6=1 7=3 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.4 1=0/0.6 4=2 5=1 6=2 7=3 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2) (type 11 ts 0 flags 0xb0001 0=0/0.6 1=0/0.4 4=2 5=2 6=3 7=3 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch2b_up
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.4 1=0/0.6 4=2 5=4194306 6=1 7=3 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.4 1=0/0.6 4=2 5=1 6=2 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2) (type 11 ts 0 flags 0x80001 0=0/0.6 1=0/0.4 4=2 5=2 6=3 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_fast_up
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 7=3 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== touch_moved
+event d/4@x86Sim-main-display (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=4194306 6=1 17=1 18=1 19=1 20=5 21=5 25=1 31=2 (type 11 ts 0 flags 0x80001 0=0/0.5 1=0/0.5 4=2 5=1 6=2 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== gamepad
+event 1/5 (type 35 ts 0 flags 0x1 0=1 5=1 7=1 8=0/0.25 10=1 11=0/0.75 12=0/0.5 13=0/-0.5 14=0/0.25 15=1 16=-1)
+== pointer_event
+assert Encountered HID event with unexpected target 54 not in known targets: (
+client (type 17 ts 0 0=3 1=-4 3=1 (type 2 ts 0 flags 0x1 0=1 1=1 2=1 3=1 4=1) (type 2 ts 0 flags 0x1 0=65280 2=1 3=1) (type 17 ts 0 0=3 1=-4 3=1))
+== scroll_event
+assert Encountered HID event with unexpected target 54 not in known targets: (
+client (type 17 ts 0 (type 6 ts 0 flags 0x2000000 phase 2 0=0/0.5 1=-6))
+== code_0_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=64 2=1 4=1)
+== code_0_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=64 4=1)
+== code_1_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=48 2=1 4=1)
+== code_1_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=48 4=1)
+== code_400_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=128 2=1 4=1)
+== code_400_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=128 4=1)
+== code_401_down
+event b/1 (type 3 ts 24000 flags 0x1 0=1 1=134 2=1 4=1)
+== code_401_up
+event b/1 (type 3 ts 24000 flags 0x1 0=1 1=134 4=1)
+== code_402_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=96 2=1 4=1)
+== code_402_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=96 4=1)
+== code_403_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=4 2=1 4=1)
+== code_403_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=4 4=1)
+== code_404_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=205 2=1 4=1)
+== code_404_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=205 4=1)
+== code_405_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=233 2=1 4=1)
+== code_405_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=233 4=1)
+== code_406_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=234 2=1 4=1)
+== code_406_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=234 4=1)
+== code_407_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=516 2=1 4=1)
+== code_407_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=516 4=1)
+== code_500_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=442 2=1 4=1)
+== code_500_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=442 4=1)
+== code_1008_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=184 2=1 4=1)
+== code_1008_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=184 4=1)
+== code_1010_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=207 2=1 4=1)
+== code_1010_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=207 4=1)
+== code_2000_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=547 2=1 4=1)
+== code_2000_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=547 4=1)
+== code_2001_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=548 2=1 4=1)
+== code_2001_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=548 4=1)
+== code_2002_down
+event b/1 (type 17 ts 24000 3=1)
+== code_2002_up
+event b/1 (type 17 ts 24000)
+== code_3000_down
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=149 2=1 4=1)
+== code_3000_up
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=149 4=1)
+== code_3001_down
+event b/1 (type 3 ts 24000 flags 0x1 0=65281 1=512 2=1 4=1)
+== code_3001_up
+event b/1 (type 3 ts 24000 flags 0x1 0=65281 1=512 4=1)
+== code_3002_down
+event b/1 (type 3 ts 24000 flags 0x1 0=11 1=45 2=1 4=1)
+== code_3002_up
+event b/1 (type 3 ts 24000 flags 0x1 0=11 1=45 4=1)
+== code_7_down
+event b/1 (type 1 ts 24000 flags 0x1 vendor ff00/10 v13 data 01000000330000)
+== code_7_up
+event b/1 (type 1 ts 24000 flags 0x1 vendor ff00/10 v13 data 02000000330000)
+== usage_c_e2
+event b/1 (type 3 ts 24000 flags 0x1 0=12 1=226 2=1 4=1)
+== usage_ff01_200
+event b/1 (type 3 ts 24000 flags 0x1 0=65281 1=512 2=1 4=1)
+== key_page_c_1ae
+event 1/6 (type 3 ts 24000 flags 0x1 0=12 1=430 2=1 4=1)
+== key_type_cd
+gskb 1 0 1
+event 1/6 (type 3 ts 24000 flags 0x1 0=7 1=4 2=1 4=1)
+== key_type_cd_again
+event 1/6 (type 3 ts 24000 flags 0x1 0=7 1=4 4=1)
+== key_type_ce
+gskb 1 0 2
+event 1/6 (type 3 ts 24000 flags 0x1 0=7 1=5 2=1 4=1)
+== key_type_3
+event 1/6 (type 3 ts 24000 flags 0x1 0=7 1=5 4=1)
+== key_opts
+event 1/6 (type 3 ts 1 flags 0x10001 0=7 1=6 2=1 3=1 4=1)
+== key_ts_flag
+event 1/6 (type 3 ts 2962962 flags 0x1 0=7 1=4 2=1 4=1)
+== key_ts_noflag
+event 1/6 (type 3 ts 23703703 flags 0x1 0=7 1=4 4=1)
+== gamepad_limits
+event 1/5 (type 35 ts 24000 flags 0x1 0=1 1=1 3=0/0.5 5=1 6=1 9=0/0.25 10=0/0.75 11=1 13=-1 14=1 15=32767/32768 16=-2147483648/nan)
+== gamepad_nan
+event 1/5 (type 35 ts 24000 flags 0x1 0=1 4=-2147483648/nan)
+== create-digitizers
+== digitizer_fields
+event d/4@x86Sim-main-display (type 11 ts 24000 flags 0xb0002 0=0/0.1 1=0/0.2 2=0/0.3 4=3 5=7 6=9 7=35 8=1 9=1 10=0/0.4 12=0/0.5 17=0/0.6 18=0/0.7 19=0/0.8 20=6/6.5 21=5/5.5 22=1 24=35 25=1 27=42 31=2 (type 11 ts 24000 flags 0xb0001 0=0/0.1 1=0/0.2 2=0/0.3 4=2 5=1 6=4 7=35 8=1 9=1 10=0/0.4 12=0/0.5 17=1 18=1 19=1 20=5 21=5 25=1 27=42 31=2))
+== digitizer_parents
+event d/4@x86Sim-main-display (type 11 ts 24000 flags 0x80003 4=3 7=3 17=1 18=1 19=1 20=5 21=5 22=1 24=3 25=1 31=2 (type 11 ts 24000 flags 0x80001 4=2 5=1 7=3 17=1 18=1 19=1 20=5 21=5 25=1 31=2 (type 1 ts 24000 flags 0x1 vendor ff00/10 v13 data 00000000)) (type 11 ts 24000 flags 0x80001 4=2 5=3 7=3 17=1 18=1 19=1 20=5 21=5 25=1 31=2))
+== digitizer_scroll_child_dropped
+event d/4@x86Sim-main-display (type 11 ts 24000 flags 0x80003 4=3 17=1 18=1 19=1 20=5 21=5 22=1 25=1 31=2)
+== inner_create
+add d/4@x86Sim-display-3 id 0xacefade0000000a {PrimaryUsagePage: 13, PrimaryUsage: 4, DeviceUsagePairs: [{DeviceUsage: 4, DeviceUsagePage: 13}], Built-In: false, DisplayIntegrated: true, displayUUID: "x86Sim-display-3"}
+== inner_touch_down
+event d/4@x86Sim-display-3 (type 11 ts 0 flags 0xb0001 0=0/0.4 1=0/0.6 4=2 5=4194306 6=1 7=3 8=1 9=1 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 0 flags 0xb0001 0=0/0.4 1=0/0.6 4=2 5=1 6=2 7=3 8=1 9=1 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== inner_touch_up
+event d/4@x86Sim-display-3 (type 11 ts 2400000 flags 0x80001 0=0/0.4 1=0/0.6 4=2 5=4194306 6=1 7=3 17=1 18=1 19=1 20=5 21=5 24=3 25=1 31=2 (type 11 ts 2400000 flags 0x80001 0=0/0.4 1=0/0.6 4=2 5=1 6=2 7=3 12=90 17=1/1.5 18=1/1.5 20=4/4.6 21=3/3.8 25=1 31=2))
+== inner_remove
+remove d/4@x86Sim-display-3
+== purple_create
+add d/4 id 0xacefade0000000b {PrimaryUsagePage: 13, PrimaryUsage: 4, DeviceUsagePairs: [{DeviceUsage: 4, DeviceUsagePage: 13}], Built-In: false, DisplayIntegrated: true}
+== mouse_create
+add 1/2 id 0xacefade0000000c {PrimaryUsagePage: 1, PrimaryUsage: 2, DeviceUsagePairs: [{DeviceUsage: 1, DeviceUsagePage: 1}, {DeviceUsage: 2, DeviceUsagePage: 1}], Built-In: false}
+== mouse_click_move
+event 1/2 (type 17 ts 24000 0=3 1=-4 3=1 (type 2 ts 24000 flags 0x1 0=1 1=1 2=1 3=1 4=1) (type 17 ts 24000 0=3 1=-4 3=1))
+== mouse_absolute
+event 1/2 (type 17 ts 24000 flags 0x1 0=0/0.25 1=0/0.75 (type 17 ts 24000 flags 0x1 0=0/0.25 1=0/0.75))
+== mouse_scroll_phase1
+event 1/2 (type 17 ts 24000 (type 6 ts 24000 flags 0x1000000 phase 1))
+== mouse_scroll_phase2
+event 1/2 (type 17 ts 24000 (type 6 ts 24000 flags 0x2000000 phase 2 1=-12/-12.5))
+== mouse_scroll_phase4
+event 1/2 (type 17 ts 24000 (type 6 ts 24000 flags 0x4000000 phase 4))
+== mouse_scroll_momentum
+event 1/2 (type 17 ts 24000 (type 6 ts 24000 flags 0x30000000 phase 48 0=1 1=2))
+== mouse_scroll_plain
+event 1/2 (type 6 ts 24000 0=1 1=2 2=3)
+== mouse_scroll_as_mouse
+event 1/2 (type 17 ts 24000 0=1 1=2 2=3)
+== mouse_create_again
+== mouse_remove
+remove 1/2
+== trackpad_create
+add d/c id 0xacefade0000000d {PrimaryUsagePage: 13, PrimaryUsage: 12, DeviceUsagePairs: [{DeviceUsage: 12, DeviceUsagePage: 13}, {DeviceUsage: 1, DeviceUsagePage: 65280}, {DeviceUsage: 12, DeviceUsagePage: 65280}, {DeviceUsage: 1, DeviceUsagePage: 1}, {DeviceUsage: 2, DeviceUsagePage: 1}, {DeviceUsage: 5, DeviceUsagePage: 13}], Built-In: false}
+== trackpad_hover
+event d/c (type 17 (type 11 ts 24000 flags 0x30003 0=0/0.3 1=0/0.4 4=3 5=4194306 6=1 7=4 8=1 9=1 17=1 18=1 19=1 20=5 21=5 22=1 31=2) (type 11 ts 24000 flags 0x30001 0=0/0.3 1=0/0.4 4=2 5=2 6=2 7=4 8=1 9=1 12=90 17=1 18=1 19=1 20=5 21=5 31=2))
+== trackpad_frame_pointer
+event d/c (type 17 0=1/1.5 1=-2/-2.5 3=1 (type 11 ts 24000 flags 0x30003 0=0/0.5 1=0/0.5 4=3 5=4194306 6=1 7=4 8=1 9=1 17=1 18=1 19=1 20=5 21=5 22=1 31=2) (type 11 ts 24000 flags 0x30001 0=0/0.5 1=0/0.5 4=2 5=2 6=2 7=4 8=1 9=1 12=90 17=1 18=1 19=1 20=5 21=5 31=2) (type 17 ts 24000 0=1/1.5 1=-2/-2.5 3=1))
+== trackpad_remove
+remove d/c
+== carplay_create
+add d/4 id 0xacefade0000000e {PrimaryUsagePage: 13, PrimaryUsage: 4, DeviceUsagePairs: [{DeviceUsage: 4, DeviceUsagePage: 13}, {DeviceUsage: 1, DeviceUsagePage: 12}, {DeviceUsage: 56, DeviceUsagePage: 1}], Built-In: false}
+== carplay_remove
+remove d/4
+== carplay_create_nodigitizer
+add c/1 id 0xacefade0000000f {PrimaryUsagePage: 12, PrimaryUsage: 1, DeviceUsagePairs: [{DeviceUsage: 1, DeviceUsagePage: 12}, {DeviceUsage: 56, DeviceUsagePage: 1}], Built-In: false}
+== carplay_remove_nodigitizer
+remove c/1
+== type_4
+client (type 4 ts 24000 flags 0x20 0=0/4.17206e-309 1=0/1.2732e-313 2=-1/-1.5)
+== type_5
+client (type 5 ts 24000 flags 0x20 2=-1/-1.5)
+== type_7
+client (type 7 ts 24000 flags 0x20 2=-1/-1.5)
+== type_9
+client (type 9 ts 24000 flags 0x20)
+== type_23
+client (type 23 ts 24000 flags 0x20 0=5 1=2 3=-1/-1.5 4=2/2.25 5=3)
+== type_32
+client (type 32 ts 24000 flags 0x20 0=5 2=6 3=-1/-1.5)
+== type_3
+== type_48
+== paloma_hands
+event ff00/6f (type 1 ts 120 flags 0x2000003 phase 2 vendor ff00/6f v13 data  (type 1 ts 120 flags 0x1000003 phase 1 vendor ff00/70 v13 data 000200 (type 4 ts 120 flags 0x2 0=0/-0.15 1=0/-0.35 2=0/-0.35) (type 10 ts 120 flags 0x2 3=3 8=0/0.899994 9=0/0.0999908 10=0/0.199997 11=0/0.299988)) (type 1 ts 120 flags 0x2000003 phase 2 vendor ff00/70 v13 data 010100 (type 4 ts 120 flags 0x2 0=0/0.15 1=0/-0.3 2=0/-0.35) (type 10 ts 120 flags 0x2 3=3 8=0/0.949997 9=0/-0.0999908 11=0/0.25)) (type 1 ts 120 flags 0x3 vendor ff00/71 v13 data  (type 4 ts 120 flags 0x1 0=0/0.5 1=1/1.25 2=0/-0.25) (type 5 ts 120 flags 0x1 0=0/0.0999908 1=0/-0.199997 2=-1)))
+== paloma_gaze_only
+event ff00/6f (type 1 ts 120 flags 0x2000003 phase 2 vendor ff00/6f v13 data  (type 1 ts 120 flags 0x3 vendor ff00/71 v13 data  (type 4 ts 120 flags 0x1 0=0/0.5 1=1/1.25 2=0/-0.25) (type 5 ts 120 flags 0x1 0=0/0.0999908 1=0/-0.199997 2=-1)))
+== paloma_pose
+event ff00/72 (type 1 ts 168 flags 0x5 vendor ff00/72 v13 data  (type 4 ts 168 0=1 1=2 2=3) (type 10 ts 168 3=3 8=0/0.5 9=0/0.5 10=0/0.5 11=0/0.5))
+== main_remove
+remove d/4@x86Sim-main-display
+== end
