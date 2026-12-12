@@ -948,7 +948,8 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
             json_resp(&mut s, 200, &serde_json::to_value(me).unwrap_or_default())
         }
         ("GET", ["api", "phones"]) => {
-            let all = srv.phones();
+            // the page's poll: what it shows may come from the hub's shared /proc snapshot (instance::showing)
+            let all = instance::showing(|| srv.phones());
             let v: Vec<Value> = all.as_array().into_iter().flatten().filter(|p| srv.visible(&g, p["id"].as_str().unwrap_or(""))).cloned().collect();
             // (x86sim_hubapi::PhoneList)
             json_resp(&mut s, 200, &json!({"schema": 1, "phones": v}))
@@ -964,7 +965,7 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
             json_resp(&mut s, 200, &json!({"server": st, "streams": streams, "available": tunnel::available()}))
         }
         // the host limits (crate::limits): their use for control links; the settings file, and changing it, the owner's
-        ("GET", ["api", "limits"]) if control => match crate::limits::status() {
+        ("GET", ["api", "limits"]) if control => match instance::showing(crate::limits::status) {
             Ok(st) => {
                 let defaults: serde_json::Map<String, Value> = crate::limits::GLOBAL.iter().map(|(k, d, t)| (k.to_string(), json!({"default": d, "tip": t}))).collect();
                 json_resp(&mut s, 200, &json!({"status": st, "config": if owner { Some(crate::limits::load_config()) } else { None }, "settings": defaults, "owner": owner}))

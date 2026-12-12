@@ -127,8 +127,11 @@ impl Hub {
         {
             let mut a = self.aot();
             a.auto_off = !hub.aot_auto;
-            // the versions to keep pre-translated: a new or removed one is checked soon
-            if in_use {
+            // the versions to keep pre-translated: a new or removed one is checked soon (every 10 s: host::runtimes reads
+            // every runtime's profile, #308)
+            static RT_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if in_use && now_s().saturating_sub(RT_LAST.load(Ordering::Relaxed)) >= 10 {
+                RT_LAST.store(now_s(), Ordering::Relaxed);
                 let present: Vec<PathBuf> = host::runtimes().into_iter().filter(|r| r.present).map(|r| r.root).collect();
                 if present != a.runtimes {
                     if !a.runtimes.is_empty() {
@@ -142,6 +145,13 @@ impl Hub {
         if !in_use {
             return;
         }
+        // #308: what follows (a phone that stopped, a stalled first boot) is looked at every 5 s, not every second:
+        // each look is a scan of every process on the host, kept up for 10 minutes after the last page closed
+        static ST_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if now_s().saturating_sub(ST_LAST.load(Ordering::Relaxed)) < 5 {
+            return;
+        }
+        ST_LAST.store(now_s(), Ordering::Relaxed);
         let sts = srv.devices.statuses();
         let running: HashSet<String> = sts.iter().filter(|s| s.phase != instance::Phase::Off).map(|s| s.id.clone()).collect();
         {
@@ -272,7 +282,12 @@ pub fn handle(srv: &Arc<Server>, req: &mut Req, g: &Grant, seg: &[&str]) -> Opti
         (_, ["api", "hub", ..]) if !owner => err(403, "the server's owner only"),
         (_, ["api", "hub", rest @ ..]) => {
             hub.seen.store(now_s(), Ordering::Relaxed);
-            route(srv, req, rest)
+            // a page's poll (GET) only shows: it may take the shared /proc snapshot; an action (POST) scans afresh
+            if m == "GET" {
+                instance::showing(|| route(srv, req, rest))
+            } else {
+                route(srv, req, rest)
+            }
         }
         // device administration (the desktop launcher's rename / remove / clone / erase / Advanced): owner only
         ("POST", ["api", "phones", id, act @ ("rename" | "remove" | "clone" | "erase" | "settings" | "install")]) if owner => {

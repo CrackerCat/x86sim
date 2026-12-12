@@ -206,7 +206,9 @@ x86sim pool down --delete
   (MCP `wait_s`) and none free, a member that is off is booted for it; `--booted-only` (MCP `booted_only`) never
   does, and waits for a booted one. `--json` also gives the member's folder (`id`) and `path`.
 - **Polling**: `pool status` reads only its own members' processes, and a device process's memory (PSS) read in
-  the last 12 s by any x86sim command is reused, so CI workers polling for a free device cost little; it answers an
+  the last 12 s by any x86sim command is reused (longer on a host with many device processes: the hub and a long-running
+  command keep their PSS reads under ~2% of a core, re-reading each process every 12 s to 2 min and following its
+  resident size in between), so CI workers polling for a free device cost little; it answers an
   error after 60 s rather than hang. Installs return once installd has the app; its pre-translation runs in the
   background, one image per batch of installs ([ARCHITECTURE.md](ARCHITECTURE.md#pre-translation-toolslauncher-x86sim-aot),
   `X86SIM_APP_AOT`).

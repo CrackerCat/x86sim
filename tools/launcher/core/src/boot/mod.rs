@@ -55,6 +55,12 @@ pub fn boots() -> Vec<BootProc> {
     Proc::all().filter(|p| p.comm() == COMM).filter_map(|p| Some(BootProc { device: PathBuf::from(p.var("A64_DEVICE")?), pid: p.0 })).collect()
 }
 
+/// [`boots`] from crate::instance::proc_table (the hub's shared snapshot inside a page's poll): for what only shows
+pub fn boots_seen() -> Vec<BootProc> {
+    let t = crate::instance::proc_table();
+    t.iter().filter(|(_, r)| r.comm == COMM).filter_map(|(p, _)| Some(BootProc { device: PathBuf::from(Proc(*p).var("A64_DEVICE")?), pid: *p })).collect()
+}
+
 /// A boot of `dev` runs (starting, or watching its phone)
 pub fn booting(dev: &Path) -> bool {
     boots().iter().any(|b| same_path(&b.device, dev))
