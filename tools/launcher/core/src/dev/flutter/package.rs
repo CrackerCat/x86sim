@@ -380,6 +380,8 @@ end
     let aggregates: Vec<Aggregate> = serde_json::from_slice(&std::fs::read(pods.join("x86sim-targets.json"))?)?;
     let xcbuild = |target: &str, extra: &[&str]| {
         let mut c = Command::new(crate::dev::tools::exe());
+        // the toolchain's environment (its Swift, swift-frontend), as the rest of the build has it
+        c.envs(crate::dev::env());
         c.args(["tool", "xcbuild", "-project"]).arg(pods.join("Pods/Pods.xcodeproj"));
         c.args(["-target", target, "-sdk", t.sdk, "-configuration", t.configuration, "-derivedDataPath"]).arg(pods.join("build/xcbuild")).args(extra).current_dir(&pods);
         // a pod's script phase may run cargo (cargokit's Rust libraries): the iOS linker and C toolchain, as Xcode
@@ -405,18 +407,20 @@ end
             r.exts.insert(user.clone(), linked);
         }
     }
-    // the registrant finds a plugin pod's headers in its framework (use_frameworks!), else in the public headers, its
-    // Swift header and module map
+    // the registrant finds a plugin pod's headers in its framework (use_frameworks!), else in the public headers and
+    // its Swift header
     r.registrant = vec!["-fmodules".into(), "-I".into(), pods.join("Pods/Headers/Public").display().to_string()];
     for p in plugins {
         let dir = products.join(&p.name);
         if glob_dir(&dir, "", ".framework").is_empty() {
             r.registrant.extend(["-I".into(), pods.join("Pods/Headers/Public").join(&p.name).display().to_string(), "-I".into(), dir.join("Swift Compatibility Header").display().to_string()]);
-            r.registrant.push(format!("-fmodule-map-file={}", dir.join(format!("{}.modulemap", p.name)).display()));
         } else {
             r.registrant.extend(["-F".into(), dir.display().to_string()]);
         }
     }
+    // and the module maps and search paths the app's settings give (linked): a plugin's headers import its own module
+    // and the pods it depends on (google_maps_flutter_ios: GoogleMaps, GoogleMapsUtils), as clang flags
+    r.registrant.extend(registrant_flags(&r.runner.compile));
     // dynamic frameworks, built or vendored: a Mach-O image, not an ar archive
     let mut stack: Vec<PathBuf> = aggregates.iter().flat_map(|a| a.pods.iter().map(|p| products.join(p))).collect();
     stack.push(products.join("XCFrameworkIntermediates"));
@@ -442,6 +446,59 @@ end
     Ok(r)
 }
 
+/// The clang flags in swiftc's COMPILE flags (`-Xcc X`, `-I D`, `-F D`); a flag of one word (`-DDEBUG`) takes no
+/// value, so it never pairs with the next one
+pub(super) fn registrant_flags(compile: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut it = compile.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "-Xcc" | "-F" | "-I" | "-D" => {
+                let Some(v) = it.next() else { break };
+                match f.as_str() {
+                    "-Xcc" => out.push(v.clone()),
+                    "-F" | "-I" => out.extend([f.clone(), v.clone()]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// V with its build setting references (`${NAME}`, `$(NAME)`) replaced by their values in VARS; `$(inherited)` and
+/// unknown names by nothing
+pub(super) fn expand(v: &str, vars: &std::collections::HashMap<&str, &str>) -> String {
+    let mut out = String::new();
+    let mut rest = v;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let close = match after.chars().next() {
+            Some('{') => '}',
+            Some('(') => ')',
+            _ => {
+                out.push('$');
+                rest = after;
+                continue;
+            }
+        };
+        match after.find(close) {
+            Some(j) => {
+                out.push_str(vars.get(&after[1..j]).copied().unwrap_or(""));
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The flags that give a target AGGREGATE's pods (product directories PODS): their modules and libraries, from the
 /// aggregate's build settings and its CONFIGURATION's xcconfig; sets PRODUCTS to where xcbuild put them
 fn linked(pods: &Path, aggregate: &str, pod_targets: &[String], configuration: &str, products: &mut PathBuf, xcbuild: &dyn Fn(&str, &[&str]) -> Result<Command>) -> Result<Linked> {
@@ -458,11 +515,63 @@ fn linked(pods: &Path, aggregate: &str, pod_targets: &[String], configuration: &
         } else if !glob_dir(&dir, "", ".swiftmodule").is_empty() {
             r.compile.extend(["-I".into(), dir.display().to_string()]);
         }
-        let map = dir.join(format!("{p}.modulemap"));
-        if map.is_file() {
-            r.compile.extend(["-Xcc".into(), format!("-fmodule-map-file={}", map.display())]);
-        }
         r.bundles.extend(glob_dir(&dir, "", ".bundle"));
+    }
+    // the app's settings, as CocoaPods writes them for the app target: its xcconfig for CONFIGURATION, with the
+    // aggregate's build settings for the variables in it (PODS_ROOT, PODS_CONFIGURATION_BUILD_DIR, ...)
+    let xcc = std::fs::read_to_string(pods.join(format!("Pods/Target Support Files/{aggregate}/{aggregate}.{}.xcconfig", configuration.to_lowercase()))).unwrap_or_default();
+    let (pods_root, build_dir) = (pods.join("Pods").display().to_string(), products.display().to_string());
+    let xcframeworks = products.join("XCFrameworkIntermediates").display().to_string();
+    let mut vars = st.clone();
+    vars.entry("PODS_ROOT").or_insert(&pods_root);
+    vars.insert("PODS_CONFIGURATION_BUILD_DIR", &build_dir);
+    vars.entry("PODS_XCFRAMEWORKS_BUILD_DIR").or_insert(&xcframeworks);
+    let setting = |k: &str| -> Vec<String> {
+        let v = xcc.lines().rev().filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim() == k).map(|(_, v)| v).unwrap_or("");
+        split(&expand(v, &vars)).into_iter().filter(|t| !t.is_empty()).collect()
+    };
+    // the compile flags: the app's module maps (each named for its module, from wherever the pod has it), header and
+    // framework search paths. Xcode gives the app these; without them a pod that is not a Swift module of its own
+    // name (an ObjC pod, GoogleMapsUtils, a vendored GoogleMaps.framework) cannot be imported.
+    let swift = setting("OTHER_SWIFT_FLAGS");
+    let mut i = 0;
+    while i < swift.len() {
+        match (swift[i].as_str(), swift.get(i + 1)) {
+            ("-Xcc", Some(v)) => {
+                // a module map the build did not make (a pod not built for this configuration) is not an error, as
+                // before: clang stops at a -fmodule-map-file that is missing
+                if v.strip_prefix("-fmodule-map-file=").is_none_or(|m| Path::new(m).is_file()) {
+                    r.compile.extend(["-Xcc".into(), v.clone()]);
+                }
+                i += 1;
+            }
+            ("-D", Some(v)) => {
+                r.compile.extend(["-D".into(), v.clone()]);
+                i += 1;
+            }
+            (x, _) if x.starts_with("-D") && x.len() > 2 => r.compile.push(x.into()),
+            _ => {}
+        }
+        i += 1;
+    }
+    for d in setting("HEADER_SEARCH_PATHS") {
+        if d.starts_with('/') && Path::new(&d).is_dir() {
+            r.compile.extend(["-Xcc".into(), format!("-I{d}")]);
+        }
+    }
+    for d in setting("SWIFT_INCLUDE_PATHS") {
+        if d.starts_with('/') && Path::new(&d).is_dir() {
+            r.compile.extend(["-I".into(), d]);
+        }
+    }
+    let mut fw_dirs = setting("FRAMEWORK_SEARCH_PATHS");
+    fw_dirs.extend(split(st.get("FRAMEWORK_SEARCH_PATHS").unwrap_or(&"")));
+    fw_dirs.push(xcframeworks.clone());
+    let mut seen = std::collections::HashSet::new();
+    fw_dirs.retain(|d| d.starts_with('/') && Path::new(d).is_dir() && seen.insert(d.clone()));
+    // the build gives the Flutter module itself (the engine framework it assembles), not CocoaPods' copy
+    for d in fw_dirs.iter().filter(|d| !Path::new(d).join("Flutter.framework").exists()) {
+        r.compile.extend(["-F".into(), d.clone()]);
     }
     let mut add = |a: &[&str]| r.link.extend(a.iter().map(|s| s.to_string()));
     for d in split(st.get("LIBRARY_SEARCH_PATHS").unwrap_or(&"")) {
@@ -470,14 +579,11 @@ fn linked(pods: &Path, aggregate: &str, pod_targets: &[String], configuration: &
             add(&["-Xlinker", "-L", "-Xlinker", &d]);
         }
     }
-    for d in split(st.get("FRAMEWORK_SEARCH_PATHS").unwrap_or(&"")).into_iter().chain([products.join("XCFrameworkIntermediates").display().to_string()]) {
-        if d.starts_with('/') && Path::new(&d).is_dir() {
-            add(&["-Xlinker", "-F", "-Xlinker", &d]);
-        }
+    for d in &fw_dirs {
+        add(&["-Xlinker", "-F", "-Xlinker", d]);
     }
     // the aggregate target clears OTHER_LDFLAGS for itself; the app's flags are in its xcconfig
-    let xcc = std::fs::read_to_string(pods.join(format!("Pods/Target Support Files/{aggregate}/{aggregate}.{}.xcconfig", configuration.to_lowercase()))).unwrap_or_default();
-    let ld = xcc.lines().rev().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "OTHER_LDFLAGS").map(|(_, v)| split(&v.replace("$(inherited)", ""))).unwrap_or_default();
+    let ld = setting("OTHER_LDFLAGS");
     let mut i = 0;
     while i < ld.len() {
         let (x, next) = (ld[i].as_str(), ld.get(i + 1).map(String::as_str));

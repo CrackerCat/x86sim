@@ -99,7 +99,10 @@ fn on_path_where(name: &str, keep: impl Fn(&Path) -> bool) -> Option<PathBuf> {
 
 /// The Swift toolchain's bin dir (where `swift` on PATH really is)
 pub fn toolchain() -> PathBuf {
-    let swift = real_swift().unwrap_or_else(|| "/usr/bin/swift".into());
+    // the Swift `x86sim dev setup swift` installs, which env() puts on PATH, when this process's PATH has none (a
+    // build started from a shell that never sourced `x86sim dev env`)
+    let managed = super::dev_home().join("swift/usr/bin/swift");
+    let swift = real_swift().or_else(|| managed.is_file().then_some(managed)).unwrap_or_else(|| "/usr/bin/swift".into());
     std::fs::canonicalize(&swift).unwrap_or(swift).parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
