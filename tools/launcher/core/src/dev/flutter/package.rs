@@ -420,14 +420,7 @@ end
     }
     // and the module maps and search paths the app's settings give (linked): a plugin's headers import its own module
     // and the pods it depends on (google_maps_flutter_ios: GoogleMaps, GoogleMapsUtils), as clang flags
-    let mut it = r.runner.compile.iter();
-    while let Some(f) = it.next() {
-        match (f.as_str(), it.next()) {
-            ("-Xcc", Some(v)) => r.registrant.push(v.clone()),
-            ("-F" | "-I", Some(v)) => r.registrant.extend([f.clone(), v.clone()]),
-            _ => {}
-        }
-    }
+    r.registrant.extend(registrant_flags(&r.runner.compile));
     // dynamic frameworks, built or vendored: a Mach-O image, not an ar archive
     let mut stack: Vec<PathBuf> = aggregates.iter().flat_map(|a| a.pods.iter().map(|p| products.join(p))).collect();
     stack.push(products.join("XCFrameworkIntermediates"));
@@ -451,6 +444,27 @@ end
     }
     r.embed.sort();
     Ok(r)
+}
+
+/// The clang flags in swiftc's COMPILE flags (`-Xcc X`, `-I D`, `-F D`); a flag of one word (`-DDEBUG`) takes no
+/// value, so it never pairs with the next one
+pub(super) fn registrant_flags(compile: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut it = compile.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "-Xcc" | "-F" | "-I" | "-D" => {
+                let Some(v) = it.next() else { break };
+                match f.as_str() {
+                    "-Xcc" => out.push(v.clone()),
+                    "-F" | "-I" => out.extend([f.clone(), v.clone()]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// V with its build setting references (`${NAME}`, `$(NAME)`) replaced by their values in VARS; `$(inherited)` and
@@ -524,7 +538,11 @@ fn linked(pods: &Path, aggregate: &str, pod_targets: &[String], configuration: &
     while i < swift.len() {
         match (swift[i].as_str(), swift.get(i + 1)) {
             ("-Xcc", Some(v)) => {
-                r.compile.extend(["-Xcc".into(), v.clone()]);
+                // a module map the build did not make (a pod not built for this configuration) is not an error, as
+                // before: clang stops at a -fmodule-map-file that is missing
+                if v.strip_prefix("-fmodule-map-file=").is_none_or(|m| Path::new(m).is_file()) {
+                    r.compile.extend(["-Xcc".into(), v.clone()]);
+                }
                 i += 1;
             }
             ("-D", Some(v)) => {

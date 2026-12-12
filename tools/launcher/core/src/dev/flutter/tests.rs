@@ -832,3 +832,9 @@ fn expand_xcconfig_references() {
     );
     assert_eq!(package::expand("$(UNKNOWN)/x $5 ${OPEN", &vars), "/x $5 ${OPEN");
 }
+
+#[test]
+fn registrant_flags_pair_only_flags_with_values() {
+    let c: Vec<String> = ["-DCOCOAPODS", "-Xcc", "-fmodule-map-file=/b/M.modulemap", "-D", "DEBUG", "-I", "/p/models", "-F", "/b/F", "-Xcc", "-I/h"].map(String::from).into();
+    assert_eq!(package::registrant_flags(&c), ["-fmodule-map-file=/b/M.modulemap", "-I", "/p/models", "-F", "/b/F", "-I/h"]);
+}
