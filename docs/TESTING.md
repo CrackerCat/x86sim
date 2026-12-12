@@ -104,8 +104,9 @@ x86sim test qa --xctestrun F.xctestrun --result-bundle R.xcresult   # also an Xc
   language and region, skipped and selected tests, time limits); `x86sim test` runs every configuration in turn
   (`--only-test-configuration` / `--skip-test-configuration`, the stand-in's `-only-test-configuration` /
   `-skip-test-configuration`) and the result bundle has a run per configuration, its tests' URLs with Xcode's
-  `?config=<name>` (equal to Xcode's for a two-configuration plan of XCTestDemo). `-testPlan NAME` builds that plan
-  instead of the scheme's default.
+  `?config=<name>` (equal to Xcode's for a two-configuration plan of XCTestDemo); `junit.xml` then names each suite's
+  configuration (`<Target>.<Class> (<configuration>)`, and a `configuration` property). `-testPlan NAME` builds that
+  plan instead of the scheme's default.
 - **Repetitions and time limits** (`--test-iterations N`, `--retry-tests-on-failure`, `--run-tests-until-failure`,
   `--test-timeouts-enabled YES`, `--default-test-execution-time-allowance S`, `--maximum-test-execution-time-allowance
   S`; the `xcodebuild` stand-in passes its options of those names): XCTest repeats the tests in the test process as
