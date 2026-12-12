@@ -62,14 +62,29 @@ module OADCocoaPodsLinux
       end
       project.save if changed
     end
-    # CocoaPods' embed and strip scripts call /usr/bin/codesign; on Linux codesign is on PATH (x86Sim's shims)
-    Dir.glob(File.join(dir, 'Pods', 'Target Support Files', '**', '*.sh')).each do |script|
-      text = File.read(script)
-      next unless text.include?('/usr/bin/codesign')
-      File.write(script, text.gsub('/usr/bin/codesign', 'codesign'))
-    end
+    fix_scripts(dir)
   rescue StandardError => e
     warn "[linux] could not adjust the workspace for Swift Build: #{e.message}"
+  end
+
+  # CocoaPods' scripts in Target Support Files (the [CP] phases run them by their path), as Linux runs them; idempotent:
+  # - the embed and strip scripts call /usr/bin/codesign; on Linux codesign is on PATH (x86Sim's shims)
+  # - they start #!/bin/sh and are bash (set -o pipefail, function): macOS's /bin/sh is bash. Where /bin/sh is another
+  #   shell (dash: Debian, Ubuntu: "set: Illegal option -o pipefail") they start #!/bin/bash
+  def self.fix_scripts(dir, sh_is_bash = sh_is_bash?)
+    bash = '/bin/bash' if !sh_is_bash && File.executable?('/bin/bash')
+    Dir.glob(File.join(dir, 'Pods', 'Target Support Files', '**', '*.sh')).each do |script|
+      text = File.read(script)
+      fixed = text.gsub('/usr/bin/codesign', 'codesign')
+      fixed = fixed.sub(%r{\A#!/bin/sh(?=\s)}, "#!#{bash}") if bash
+      File.write(script, fixed) unless fixed == text
+    end
+  end
+
+  def self.sh_is_bash?
+    File.basename(File.realpath('/bin/sh')) == 'bash'
+  rescue SystemCallError
+    false
   end
 end
 

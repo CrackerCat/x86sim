@@ -183,4 +183,42 @@ mod tests {
         assert_eq!(pinned(), "1.16.2");
         assert_eq!(gems().count(), 41);
     }
+
+    /// CocoaPods' scripts start #!/bin/sh and are bash (`set -o pipefail`, `function`), and their [CP] phases run them
+    /// by their path: where /bin/sh is dash (Debian, Ubuntu) a React Native app's "[CP] Copy XCFrameworks" failed with
+    /// "set: Illegal option -o pipefail". After `pod install`, linux.rb has them start #!/bin/bash there. Needs a ruby
+    #[test]
+    fn pod_scripts_run_where_sh_is_not_bash() {
+        let Some(ruby) = Some(pod_home().join("ruby/bin/ruby")).filter(|r| r.is_file()).or_else(|| crate::dev::which("ruby")) else {
+            return eprintln!("skipped: no ruby");
+        };
+        let d = crate::aot::scratch().join(format!("pod-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let script = d.join("Pods/Target Support Files/Dep/Dep-xcframeworks.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\nset -e\nset -u\nset -o pipefail\n\nfunction say {\n  echo \"$1\" | cat\n}\nsay ok\n/usr/bin/codesign --help >/dev/null 2>&1 || true\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let run = || Command::new(&script).output().unwrap();
+        let sh_is_bash = std::fs::canonicalize("/bin/sh").is_ok_and(|p| p.file_name().is_some_and(|n| n == "bash"));
+        if !sh_is_bash {
+            // as CocoaPods writes it: Ubuntu 24.04's dash stops at "set: Illegal option -o pipefail", a dash that has
+            // pipefail (Ubuntu 26.04's) at "function: not found"
+            assert!(!run().status.success());
+        }
+        let fix = |sh: &str| {
+            let st = Command::new(&ruby).arg(format!("-r{}", assets().join("cocoapods/linux.rb").display())).args(["-e", "OADCocoaPodsLinux.fix_scripts(ARGV[0], ARGV[1] == 'bash')"]).arg(&d).arg(sh).status().unwrap();
+            assert!(st.success());
+            std::fs::read_to_string(&script).unwrap()
+        };
+        // /bin/sh is bash (macOS, Arch, Fedora): the shebang stays; codesign is called by name
+        let t = fix("bash");
+        assert!(t.starts_with("#!/bin/sh\n") && t.contains("\ncodesign --help") && !t.contains("/usr/bin/codesign"), "{t}");
+        // another /bin/sh: bash, once
+        let t = fix("dash");
+        assert!(t.starts_with("#!/bin/bash\nset -e\n"), "{t}");
+        assert_eq!(fix("dash"), t);
+        let o = run();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout) == "ok\n", "{o:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
