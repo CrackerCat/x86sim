@@ -30,12 +30,14 @@ pub struct Devices {
     /// CPU is sampled between polls: one monitor for every request, its last poll kept a moment
     monitor: Mutex<(instance::Monitor, Option<Instant>, Vec<Status>)>,
     logs: Mutex<HashMap<String, LogTail>>,
+    /// the simulated location each device was last given here (locationd has no "what is it now"), by device id
+    locations: Mutex<HashMap<String, Value>>,
 }
 
 impl Default for Devices {
     fn default() -> Self {
         // its /proc snapshots serve the hub's other polls too (instance::share_scans)
-        Devices { monitor: Mutex::new((instance::Monitor::sharing(), None, vec![])), logs: Default::default() }
+        Devices { monitor: Mutex::new((instance::Monitor::sharing(), None, vec![])), logs: Default::default(), locations: Default::default() }
     }
 }
 
@@ -252,6 +254,116 @@ impl Devices {
         };
         r.map_err(|e| bad(500, e.lines().last().unwrap_or(&e).to_string()))?;
         self.simulate(inst)
+    }
+}
+
+impl Devices {
+    /// Location: the built-in scenarios (City Run, Freeway Drive, ...) and what this hub last set
+    pub fn location(&self, inst: &Instance) -> Answer {
+        let dev = crate::simctl::Dev::of(inst);
+        let running = dev.running();
+        // a device still starting may not answer yet: the fold still sets a place or a route
+        let scenarios: Vec<String> = if running { crate::simctl::location_scenarios(&dev).map(|v| v.into_iter().map(|s| s.0).collect()).unwrap_or_default() } else { vec![] };
+        let mut m = self.locations.lock().unwrap();
+        if !running {
+            m.remove(&inst.id); // a stopped device has lost what was set
+        }
+        let current = m.get(&inst.id).cloned().unwrap_or(Value::Null);
+        drop(m);
+        Ok(json!({"running": running, "scenarios": scenarios, "current": current}))
+    }
+
+    /// One change, as `x86sim location` (CLSimulationManager -> locationd): `{"point": "30.0444, 31.2357"}` (also a
+    /// map link with the place in it), `{"clear": true}`, `{"scenario": "City Run"}`, or `{"route": "lat,lon\nlat,lon
+    /// ...", "speed": 20}` (m/s, waypoints one per line or separated by `;`)
+    pub fn set_location(&self, inst: &Instance, b: &Value) -> Answer {
+        use crate::simctl::Location;
+        let dev = crate::simctl::Dev::of(inst);
+        if !dev.running() {
+            return Err(bad(409, format!("{} is not running", inst.name)));
+        }
+        let (l, current) = if b["clear"] == true {
+            (Location::Clear, Value::Null)
+        } else if let Some(p) = b["point"].as_str() {
+            let [lat, lon] = point(p).ok_or_else(|| bad(400, "a place: lat, lon (or a map link with them)"))?;
+            (Location::Set(lat, lon), json!({"kind": "point", "lat": lat, "lon": lon}))
+        } else if let Some(n) = b["scenario"].as_str().filter(|n| !n.is_empty()) {
+            (Location::Scenario(n.to_string()), json!({"kind": "scenario", "name": n}))
+        } else if let Some(r) = b["route"].as_str() {
+            let points: Vec<[f64; 2]> = r.split(['\n', ';']).map(str::trim).filter(|l| !l.is_empty()).map(|l| point(l).ok_or_else(|| bad(400, format!("not a place: {l}")))).collect::<Result<_, _>>()?;
+            if points.len() < 2 {
+                return Err(bad(400, "a route needs at least two places"));
+            }
+            let speed = match &b["speed"] {
+                Value::Null => 20.0,
+                v => v.as_f64().filter(|v| *v > 0.0 && *v <= 1000.0).ok_or_else(|| bad(400, "a speed in m/s, above 0 and at most 1000"))?,
+            };
+            (Location::Route { points: points.clone(), opts: vec![("speed".into(), speed)] }, json!({"kind": "route", "points": points, "speed": speed}))
+        } else {
+            return Err(bad(400, "nothing to change"));
+        };
+        crate::simctl::location(&dev, &l).map_err(|e| bad(500, format!("{e:#}")))?;
+        let mut m = self.locations.lock().unwrap();
+        if current.is_null() {
+            m.remove(&inst.id);
+        } else {
+            m.insert(inst.id.clone(), current);
+        }
+        drop(m);
+        self.location(inst)
+    }
+}
+
+/// A place: "lat, lon" (space, comma or both between them), or the first such pair in a map link
+/// (`.../@30.0444,31.2357,15z`, `?q=30.04,31.23`, `?ll=…`, `#map=15/30.04/31.23`)
+fn point(s: &str) -> Option<[f64; 2]> {
+    let ok = |a: f64, b: f64| ((-90.0..=90.0).contains(&a) && (-180.0..=180.0).contains(&b)).then_some([a, b]);
+    let nums = |t: &str| -> Vec<f64> { t.split([',', ' ', '/', '&', '=', '@', '?', '#']).filter(|x| !x.is_empty()).filter_map(|x| x.parse::<f64>().ok()).collect() };
+    let t = s.trim();
+    // just the two numbers (a link's other numbers, a zoom or a house number, are not a place)
+    if !t.chars().any(|c| c.is_ascii_alphabetic()) {
+        return if let [a, b] = nums(t)[..] { ok(a, b) } else { None };
+    }
+    // a link: the place follows "@", "q=", "ll=", "query=", "destination=", "geo:" or "map=<zoom>/"
+    for key in ["@", "q=", "ll=", "query=", "destination=", "geo:"] {
+        if let Some(i) = t.find(key) {
+            let rest = &t[i + key.len()..];
+            let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | ',' | '+'))).unwrap_or(rest.len());
+            if let [a, b, ..] = nums(&rest[..end].replace('+', ""))[..] {
+                return ok(a, b);
+            }
+        }
+    }
+    if let Some(i) = t.find("map=") {
+        let v: Vec<f64> = t[i + 4..].split(['/', '&']).filter_map(|x| x.parse().ok()).collect();
+        if let [_, a, b, ..] = v[..] {
+            return ok(a, b);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::point;
+
+    #[test]
+    fn places_from_text_and_links() {
+        assert_eq!(point("30.0444, 31.2357"), Some([30.0444, 31.2357]));
+        assert_eq!(point("30.0444 31.2357"), Some([30.0444, 31.2357]));
+        assert_eq!(point("-33.86,151.21"), Some([-33.86, 151.21]));
+        assert_eq!(point("https://www.google.com/maps/@30.0444,31.2357,15z"), Some([30.0444, 31.2357]));
+        assert_eq!(point("https://maps.google.com/?q=30.0444,31.2357"), Some([30.0444, 31.2357]));
+        assert_eq!(point("https://maps.apple.com/?ll=30.0444,31.2357&z=10"), Some([30.0444, 31.2357]));
+        assert_eq!(point("https://www.openstreetmap.org/#map=15/30.0444/31.2357"), Some([30.0444, 31.2357]));
+        assert_eq!(point("geo:30.0444,31.2357"), Some([30.0444, 31.2357]));
+        assert_eq!(point("https://www.google.com/maps/place/Cairo/@30.0444,31.2357,12z/data=!3m1!4b1"), Some([30.0444, 31.2357]));
+        assert_eq!(point("https://maps.apple.com/?address=10%20Main%20St&z=10"), None);
+        assert_eq!(point("NaN, 1"), None);
+        assert_eq!(point("1, 2, 3"), None);
+        assert_eq!(point("91, 10"), None);
+        assert_eq!(point("Cairo"), None);
+        assert_eq!(point(""), None);
     }
 }
 
