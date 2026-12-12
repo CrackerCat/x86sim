@@ -570,6 +570,12 @@ pub trait Ask {
     fn choose(&mut self, title: &str, options: &[String]) -> Result<usize>;
 }
 
+/// signin/init's 400 with serviceErrors[].code "-900007", the refusal a browser answers by sending it again
+fn init_refused_900007(r: &Resp) -> bool {
+    r.status == 400
+        && r.json().get("serviceErrors").and_then(|e| e.as_array()).is_some_and(|e| e.iter().any(|x| x.get("code").and_then(|c| c.as_str()) == Some("-900007")))
+}
+
 fn auth_headers<'a>(key: &'a str, sess: &'a (String, String)) -> Vec<(&'a str, &'a str)> {
     let mut h = vec![("Content-Type", "application/json"), ("Accept", "application/json, text/javascript"), ("X-Requested-With", "XMLHttpRequest"), ("X-Apple-Widget-Key", key)];
     if !sess.0.is_empty() {
@@ -616,12 +622,15 @@ fn login_inner(apple_id: &str, password: &str, xtool: bool, ask: &mut dyn Ask) -
         _ => None,
     };
     let srp = Srp::new()?;
-    let init = http.req(
-        "POST",
-        &format!("{IDMSA}/signin/init"),
-        &auth_headers(&key, &none),
-        Some(serde_json::to_vec(&json!({"a": B64.encode(srp.a_bytes()), "accountName": apple_id, "protocols": ["s2k", "s2k_fo"]}))?.as_slice()),
-    )?;
+    let init_body = serde_json::to_vec(&json!({"a": B64.encode(srp.a_bytes()), "accountName": apple_id, "protocols": ["s2k", "s2k_fo"]}))?;
+    let mut init = http.req("POST", &format!("{IDMSA}/signin/init"), &auth_headers(&key, &none), Some(init_body.as_slice()))?;
+    // For some accounts Apple refuses the first signin/init with HTTP 400 and service error -900007 (no message) and
+    // accepts the same request sent again straight away, as the sign-in page in a browser does (icloudpd#1530 found
+    // it in a recording of icloud.com; it failed there on every first try for one account). Sent once more.
+    if init_refused_900007(&init) {
+        ask.say("Apple refused the first step of the sign-in (-900007); sending it again, as a browser does…");
+        init = http.req("POST", &format!("{IDMSA}/signin/init"), &auth_headers(&key, &none), Some(init_body.as_slice()))?;
+    }
     if init.status != 200 {
         bail!("{}", sign_in_error(&init, apple_id, "init"));
     }
@@ -1561,6 +1570,16 @@ pub fn get_xcode(o: &GetXcode, say: &mut dyn FnMut(&str)) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn init_refusal_900007_is_recognized() {
+        let r = |status: u16, body: &str| Resp { status, headers: vec![], body: body.as_bytes().to_vec() };
+        // the answer seen for cole's account on the first try (and in icloudpd#1499)
+        assert!(init_refused_900007(&r(400, r#"{ "iteration" : 0, "serviceErrors" : [ { "code" : "-900007", "suppressDismissal" : false } ] }"#)));
+        assert!(!init_refused_900007(&r(400, r#"{"serviceErrors":[{"code":"-20101","message":"Your Apple Account or password was incorrect."}]}"#)));
+        assert!(!init_refused_900007(&r(200, r#"{"iteration":20000,"salt":"AA==","protocol":"s2k","b":"AA==","c":"x"}"#)));
+        assert!(!init_refused_900007(&r(400, "not json")));
+    }
+
     use super::*;
 
     #[test]
