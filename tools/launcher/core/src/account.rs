@@ -621,15 +621,21 @@ fn login_inner(apple_id: &str, password: &str, xtool: bool, ask: &mut dyn Ask) -
         (Some(bits), Some(ch)) => Some(hashcash(bits, ch)),
         _ => None,
     };
-    let srp = Srp::new()?;
-    let init_body = serde_json::to_vec(&json!({"a": B64.encode(srp.a_bytes()), "accountName": apple_id, "protocols": ["s2k", "s2k_fo"]}))?;
-    let mut init = http.req("POST", &format!("{IDMSA}/signin/init"), &auth_headers(&key, &none), Some(init_body.as_slice()))?;
+    // signin/init starts SRP: the account name and a fresh ephemeral key (no password; that is proven at complete)
+    let send_init = |srp: &Srp| -> Result<Resp> {
+        let body = serde_json::to_vec(&json!({"a": B64.encode(srp.a_bytes()), "accountName": apple_id, "protocols": ["s2k", "s2k_fo"]}))?;
+        http.req("POST", &format!("{IDMSA}/signin/init"), &auth_headers(&key, &none), Some(body.as_slice()))
+    };
+    let mut srp = Srp::new()?;
+    let mut init = send_init(&srp)?;
     // For some accounts Apple refuses the first signin/init with HTTP 400 and service error -900007 (no message) and
-    // accepts the same request sent again straight away, as the sign-in page in a browser does (icloudpd#1530 found
-    // it in a recording of icloud.com; it failed there on every first try for one account). Sent once more.
+    // accepts it sent again straight away, as the sign-in page in a browser does (icloudpd#1530 found it in a
+    // recording of icloud.com; it failed there on every first try for one account). Sent once more, with a new key:
+    // an SRP ephemeral key is not used for two exchanges.
     if init_refused_900007(&init) {
         ask.say("Apple refused the first step of the sign-in (-900007); sending it again, as a browser does…");
-        init = http.req("POST", &format!("{IDMSA}/signin/init"), &auth_headers(&key, &none), Some(init_body.as_slice()))?;
+        srp = Srp::new()?;
+        init = send_init(&srp)?;
     }
     if init.status != 200 {
         bail!("{}", sign_in_error(&init, apple_id, "init"));
@@ -744,6 +750,8 @@ fn sign_in_error(r: &Resp, apple_id: &str, step: &str) -> String {
     }
     let code = r.apple_code();
     match (r.status, code.as_str()) {
+        // login_inner has already sent signin/init a second time
+        (_, "-900007") => "Apple refused the start of the sign-in twice (-900007, an error Apple doesn't explain, which usually passes): wait a minute, then sign in again".to_string(),
         (401, _) | (_, "-20101") => format!("wrong Apple ID or password for {apple_id}{}", if msg.is_empty() { String::new() } else { format!(" (Apple: {msg})") }),
         (403, _) | (_, "-20209") | (_, "-20283") => {
             format!("Apple refused the sign-in: this Apple ID looks locked or disabled{}. Unlock it at https://iforgot.apple.com", if msg.is_empty() { String::new() } else { format!(" ({msg})") })
@@ -1570,17 +1578,21 @@ pub fn get_xcode(o: &GetXcode, say: &mut dyn FnMut(&str)) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn init_refusal_900007_is_recognized() {
         let r = |status: u16, body: &str| Resp { status, headers: vec![], body: body.as_bytes().to_vec() };
-        // the answer seen for cole's account on the first try (and in icloudpd#1499)
-        assert!(init_refused_900007(&r(400, r#"{ "iteration" : 0, "serviceErrors" : [ { "code" : "-900007", "suppressDismissal" : false } ] }"#)));
+        // the answer Apple gave a first signin/init (as in icloudpd#1499)
+        let refused = r(400, r#"{ "iteration" : 0, "serviceErrors" : [ { "code" : "-900007", "suppressDismissal" : false } ] }"#);
+        assert!(init_refused_900007(&refused));
         assert!(!init_refused_900007(&r(400, r#"{"serviceErrors":[{"code":"-20101","message":"Your Apple Account or password was incorrect."}]}"#)));
         assert!(!init_refused_900007(&r(200, r#"{"iteration":20000,"salt":"AA==","protocol":"s2k","b":"AA==","c":"x"}"#)));
         assert!(!init_refused_900007(&r(400, "not json")));
+        // refused again after the retry: said in words, not as Apple's JSON
+        let e = sign_in_error(&refused, "someone@example.com", "init");
+        assert!(e.contains("twice") && e.contains("-900007") && !e.contains("suppressDismissal"), "{e}");
     }
-
-    use super::*;
 
     #[test]
     fn overlapping_requests_keep_separate_cookie_jars() -> Result<()> {
