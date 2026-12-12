@@ -1116,7 +1116,8 @@ template <bool Variadic> static void h_openat_dprotected(GuestThread &t, u32 i) 
 // process (___open_dprotected_np in the player, the syscall number taken for its path); add_thunk now keeps the
 // number for this handler. A call goes to the thunk of the libsystem_kernel export when that export has a handler of
 // its own (signals, memory, kill, exit, kevent's timebase; every Mach trap goes to its export's thunk), the rest to
-// Darling's syscall(), which takes XNU numbers. Each number is logged the first time it is seen.
+// Darling's syscall(), which takes XNU numbers. Each number is logged the first time it is seen; with
+// X86SIM_A64_SYSCALL_LOG (xnulog.cpp) also its calls' arguments and results.
 namespace {
 struct XnuRoute { int n; const char *names[2]; };
 constexpr XnuRoute kBsdRoutes[] = {
@@ -1189,8 +1190,8 @@ void h_xnu_syscall(GuestThread &t, u32) {
     }
     const bool mach = n < 0 && !indirect;
     const bool known = mach ? n > -kXnuMachMax : n > 0 && n < kXnuBsdMax;
+    const int slot = !known ? -1 : n >= 0 ? (int)n : kXnuBsdMax - 1 - (int)n;
     if (known) {
-        const int slot = n >= 0 ? (int)n : kXnuBsdMax - 1 - (int)n;
         const uint64_t bit = 1ull << (slot & 63);
         if (!(g_xnu_seen[slot >> 6].fetch_or(bit, std::memory_order_relaxed) & bit))
             logf("xnu syscall %ld%s (svc #0x80 at %#lx %s, lr %#lx %s)", n, indirect ? " (indirect)" : mach ? " (Mach trap)" : "",
@@ -1223,6 +1224,8 @@ void h_xnu_syscall(GuestThread &t, u32) {
         r0 = 4;  // KERN_INVALID_ARGUMENT, as XNU's kern_invalid
     } else if (!known) {
         e = ENOSYS;
+    } else if (xnu_bad_pointer(n, a)) {
+        e = EFAULT;
     } else {
         static const void *sys = dsym("syscall");
         if (!sys) e = ENOSYS;
@@ -1241,6 +1244,8 @@ void h_xnu_syscall(GuestThread &t, u32) {
             else if (n == 42) { r0 = (u32)fds[0]; r1 = (u32)fds[1]; }
         }
     }
+    if (known && xnu_log_want(slot))  // (before errno is put back: logging may open its file)
+        xnu_log_call(t, n, indirect, mach, th != ~0u ? g_thunks[th].name.c_str() : nullptr, a, r0, r1, e, pc - 4);
     *err = errno0;
     for (int k = 2; k < 18; k++) if (k != 16) t.set_x(k, keep[k]);
     for (int k = 0; k < 16; k++) t.st.vec[k] = vkeep[k];
