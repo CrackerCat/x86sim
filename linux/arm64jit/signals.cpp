@@ -306,7 +306,8 @@ void fault_backtrace(GuestThread &t) {
     }
 }
 }  // namespace
-int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt) {
+int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt,
+                    int host_sig, int host_code) {
     if (!guest_sig_handled(t, sig)) return 0;
     // a stack overflow: only a handler on the alternate stack can run (XNU kills the process otherwise)
     if (need_alt && (!(g_act[sig].flags.load() & kSA_ONSTACK) || !t.alt_size)) return 0;
@@ -334,7 +335,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
         logf("guest signal %d (code %d) at pc %#lx %s%s addr %#lx lr %#lx %s: the guest's handler runs", sig, code,
              (unsigned long)pc, where(pc).c_str(), at, (unsigned long)addr, (unsigned long)t.x(30), where(t.x(30)).c_str());
         static std::atomic<int> traced{0};
-        if (traced.fetch_add(1) < 4) fault_backtrace(t);
+        if (traced.fetch_add(1) < 4) fault_backtrace(t), fault_addr_report(t, addr, esr & 1u << 6, host_sig, host_code);
     } else {
         // the thunk's arguments and the guest code that called it (x86sim#264: which caller passed the bad pointer)
         logf("guest signal %d (code %d) at pc %#lx (native code of thunk %s) addr %#lx args %#lx %#lx %#lx %#lx %#lx "
@@ -342,8 +343,12 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
              (unsigned long)t.x(0), (unsigned long)t.x(1), (unsigned long)t.x(2), (unsigned long)t.x(3),
              (unsigned long)t.x(4), (unsigned long)t.x(30), where(t.x(30)).c_str());
         static std::atomic<int> traced{0};
-        if (traced.fetch_add(1) < 4) fault_backtrace(t);
+        if (traced.fetch_add(1) < 4) fault_backtrace(t), fault_addr_report(t, addr, esr & 1u << 6, host_sig, host_code);
     }
+    // a re-raise from inside the handler names this fault (host.cpp on_fault); nested faults: the innermost
+    const int osig = t.fault_sig;
+    const u64 opc = t.fault_pc, oaddr = t.fault_addr;
+    t.fault_sig = sig, t.fault_pc = pc, t.fault_addr = addr;
     FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
     if (f.switched) {
         // blocked across the switches (fault_call); the guest's handler runs with this handler's mask
@@ -352,6 +357,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
         a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
         raw_mask(SIG_SETMASK, &f.mask, nullptr);
     } else fault_call(&f);
+    t.fault_sig = osig, t.fault_pc = opc, t.fault_addr = oaddr;
     // rare, and what a crash or a runtime's fault handling (NullReferenceException) went through: one line each
     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: handler %s%s", sig, code, (unsigned long)pc, (unsigned long)addr,
          at, f.changed ? "changed the context, resuming at pc " : "returned, retrying",
@@ -586,6 +592,14 @@ void susp_thread_init(GuestThread &t) {
 // every registered guest thread (x86sim debug; callers hold dbg_threads_mutex())
 void for_each_guest_thread(void (*fn)(GuestThread *, void *), void *arg) {
     for (int k = 0; k < kReg; k++) if (GuestThread *t = g_reg_t[k].load()) fn(t, arg);
+}
+// From a fault handler: g_reg_mu alone keeps every registered GuestThread (and its stack) alive, susp_thread_fini
+// removes a thread under it before freeing it. Tried, never waited for (its holder may be the faulting thread).
+bool try_each_guest_thread(void (*fn)(GuestThread *, void *), void *arg) {
+    std::unique_lock<std::mutex> l(g_reg_mu, std::try_to_lock);
+    if (!l.owns_lock()) return false;
+    for_each_guest_thread(fn, arg);
+    return true;
 }
 void susp_thread_fini(GuestThread &t) {
     // Not parked while the registry's locks are held (GitHub issue #231: a holder parked by a GC's thread_suspend would

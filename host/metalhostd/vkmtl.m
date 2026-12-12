@@ -35,9 +35,13 @@
 #import <string.h>
 #import <unistd.h>
 #include "vkmtl_proto.h"
+#include "vkmtl_reach.h"
 
 #define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
+// mtlvk takes VKMTL_C_TOUCH (its HELLO reply offered VKMTL_FEATURE_TOUCH): command buffers report what they reach
+// without naming it (vkmtl_reach.h)
+static BOOL g_vk_touch;
 #define VKTRACE(...) do { if (g_verbose) VKLOG(__VA_ARGS__); } while (0)
 
 // Platforms 1: the same libSystem symbol under another name (tvOS/watchOS headers mark syscall() unavailable)
@@ -273,6 +277,7 @@ static VKMTLDevice* g_device;
 @interface VKMTLResource : VKMTLObject {
 @public
 	MTLResourceOptions _options;
+	uint64_t _heapKey;         // made from a VKMTLHeap: its key (vkmtl_reach.h), 0 otherwise
 }
 @end
 
@@ -291,6 +296,7 @@ static VKMTLDevice* g_device;
 - (uint64_t)uniqueIdentifier { return _vkid; }
 - (BOOL)isPurgeable { return NO; }
 - (void)dealloc {
+	if (_heapKey && _vkid) vkr_heap_remove(_heapKey, _vkid);
 	if (_vkid) vk_send(VKMTL_OBJ_DEL, &_vkid, 8);  // VKMTLBuffer/VKMTLTexture sent it already (and cleared _vkid)
 	[super dealloc];
 }
@@ -307,6 +313,7 @@ static VKMTLDevice* g_device;
 	void (^_deallocator)(void*, NSUInteger);
 	BOOL _copied;              // mtlvk holds a copy: BUF_WRITE before commits, BUF_READ after
 	uint64_t _gpuAddress;      // the buffer's address in mtlvk's (the runtime's) GPU address space
+	BOOL _hasArgs;             // an argument encoder wrote into it: its slots are in vkmtl_reach.h
 }
 @end
 
@@ -366,6 +373,8 @@ static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 		[g_copiedBuffers removeObject:[NSValue valueWithNonretainedObject:self]];
 		pthread_mutex_unlock(&g_copied_lock);
 	}
+	if (_hasArgs) vkr_arg_forget(_vkid);
+	if (_heapKey) vkr_heap_remove(_heapKey, _vkid);
 	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
 	_vkid = 0;
 	if (_ownedLen) munmap(_contents, _ownedLen);
@@ -582,6 +591,7 @@ static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 - (NSUInteger)bufferOffset { return _iosurface ? 0 : _bufOffset; }
 - (NSUInteger)bufferBytesPerRow { return _iosurface ? 0 : _bufBPR; }
 - (void)dealloc {
+	if (_heapKey) vkr_heap_remove(_heapKey, _vkid);
 	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);  // before the buffer it lives in
 	_vkid = 0;
 	[_buffer release];
@@ -824,6 +834,16 @@ static void vk_check_all_listeners(void) {
 
 typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 
+// A heap hands out ordinary buffers and textures (mtlvk allocates each on its own); its sizes are bookkeeping only.
+// Which resources it made is kept (vkmtl_reach.h, under _key): useHeap: reaches them all.
+@interface VKMTLHeap : VKMTLObject {
+@public
+	MTLHeapDescriptor* _desc;
+	NSUInteger _used;
+	uint64_t _key;
+}
+@end
+
 @interface VKMTLCommandBuffer : VKMTLObject {
 @public
 	VKMTLCommandQueue* _queue;
@@ -843,9 +863,11 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	BOOL _enqueued, _ready;               // in that order / committed, waiting for the ones enqueued before it
 }
 - (void)vkSend;
+- (void)vkCountSurfaces;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count;
 - (void)keep:(id)o;
+- (void)useHeap:(id<MTLHeap>)h;
 @end
 
 static NSMutableDictionary* g_inflight; // @(cb id) -> VKMTLCommandBuffer
@@ -1336,8 +1358,11 @@ uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 - (void)useResources:(const id<MTLResource> __unsafe_unretained*)rs count:(NSUInteger)n usage:(MTLResourceUsage)u {
 	for (NSUInteger k = 0; k < n; k++) [self useResource:rs[k] usage:u];
 }
-- (void)useHeap:(id<MTLHeap>)h { (void)h; VKLOG("useHeap: heaps are not implemented"); }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained*)h count:(NSUInteger)n { (void)h; (void)n; VKLOG("useHeaps: heaps are not implemented"); }
+// the command buffer keeps the heap: at commit its resources go to mtlvk as reached (VKMTL_C_TOUCH)
+- (void)useHeap:(id<MTLHeap>)h { [_cb useHeap:h]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained*)h count:(NSUInteger)n {
+	for (NSUInteger k = 0; k < n; k++) [_cb useHeap:h[k]];
+}
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { (void)w; (void)h; }
 @end
 
@@ -1601,8 +1626,15 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 - (void)useResources:(const id<MTLResource> __unsafe_unretained*)rs count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
 	(void)s; [self useResources:rs count:n usage:u];
 }
-- (void)useHeap:(id<MTLHeap>)h { (void)h; VKLOG("useHeap: heaps are not implemented"); }
-- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s { (void)h; (void)s; VKLOG("useHeap: heaps are not implemented"); }
+// as the compute encoder's
+- (void)useHeap:(id<MTLHeap>)h { [_cb useHeap:h]; }
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s { (void)s; [_cb useHeap:h]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained*)h count:(NSUInteger)n {
+	for (NSUInteger k = 0; k < n; k++) [_cb useHeap:h[k]];
+}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained*)h count:(NSUInteger)n stages:(MTLRenderStages)s {
+	(void)s; [self useHeaps:h count:n];
+}
 // draws
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
 	uint32_t c[6] = { (uint32_t)t, (uint32_t)s, (uint32_t)n, (uint32_t)i, (uint32_t)bi, 0 };
@@ -1682,6 +1714,26 @@ static _Atomic uint32_t* vk_pending(void) {
 	[super dealloc];
 }
 - (void)keep:(id)o { if (o) [_keep addObject:o]; }
+- (void)useHeap:(id<MTLHeap>)h { if ([(id)h isKindOfClass:[VKMTLHeap class]]) [self keep:h]; }
+// What the command buffer reaches without naming it (vkmtl_reach.h): the slots of the argument buffers it binds (and
+// of those they hold) and the resources of the heaps it used. *out malloc'd.
+- (size_t)vkReach:(uint64_t**)out {
+	uint64_t *bufs = NULL, *heaps = NULL;
+	size_t nb = 0, nh = 0, n = 0;
+	*out = NULL;
+	for (id o in _keep) {
+		if ([o isKindOfClass:[VKMTLBuffer class]] && ((VKMTLBuffer*)o)->_hasArgs) {
+			bufs = realloc(bufs, (nb + 1) * 8);
+			bufs[nb++] = ((VKMTLBuffer*)o)->_vkid;
+		} else if ([o isKindOfClass:[VKMTLHeap class]]) {
+			heaps = realloc(heaps, (nh + 1) * 8);
+			heaps[nh++] = ((VKMTLHeap*)o)->_key;
+		}
+	}
+	if (nb || nh) n = vkr_reach(bufs, nb, heaps, nh, out);
+	free(bufs); free(heaps);
+	return n;
+}
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n {
 	wb_u32(&_cmds, kind); wb_u32(&_cmds, n); wb_put(&_cmds, d, n);
 	_count++;
@@ -1751,6 +1803,11 @@ static _Atomic uint32_t* vk_pending(void) {
 	if (!g_inflight) g_inflight = [[NSMutableDictionary alloc] init];
 	g_inflight[@(_vkid)] = self;
 	pthread_mutex_unlock(&g_inflight_lock);
+	// GitHub #309: the surfaces count from the commit, before "scheduled" goes back to the client and before the
+	// command buffer waits its turn in the enqueue order (vkFlush). Counted in vkSend, a Lock could come between: the
+	// client had heard "scheduled", or a command buffer enqueued before this one was not committed yet, and the
+	// reader got the surface before the GPU wrote it.
+	[self vkCountSurfaces];
 	// x86Sim: scheduled handlers run before the command buffer goes to mtlvk. Run after it, a fast completion (on the
 	// completion queue) could call the completed handlers first: MTLSimImplementation then sent the client "completed"
 	// (message 101, the client drops the command buffer's ref) before "scheduled" (100), and the client crashed looking
@@ -1774,8 +1831,9 @@ static _Atomic uint32_t* vk_pending(void) {
 	pthread_mutex_unlock(&_queue->_olock);
 	[_queue vkFlush];
 }
-// to mtlvk (the queue's _olock held: in enqueue order)
-- (void)vkSend {
+// implicit IOSurface sync: counts once for each IOSurface under a texture this command buffer uses, until
+// finishWithStatus (at commit: everything is encoded)
+- (void)vkCountSurfaces {
 	_Atomic uint32_t* pend = vk_pending();
 	if (pend) for (id o in _keep) {
 		if (![o isKindOfClass:[VKMTLTexture class]]) continue;
@@ -1788,11 +1846,24 @@ static _Atomic uint32_t* vk_pending(void) {
 		_surfs[_nsurfs++] = sid;
 		atomic_fetch_add(&pend[sid % IOSURF_PENDING_N], 1);
 	}
+}
+// to mtlvk (the queue's _olock held: in enqueue order)
+- (void)vkSend {
 	vk_push_copied();
+	// x86Sim: what its shaders reach without a command naming it, last: mtlvk copies the mirrors of all of it (on a
+	// device that imports no guest memory) around the whole command buffer
+	uint64_t* reach = NULL;
+	size_t nreach = g_vk_touch ? [self vkReach:&reach] : 0;
 	wbuf b = { 0 };
-	wb_u64(&b, _queue->_vkid); wb_u64(&b, _vkid); wb_u32(&b, _count); wb_u32(&b, 0);
+	wb_u64(&b, _queue->_vkid); wb_u64(&b, _vkid); wb_u32(&b, _count + (nreach != 0)); wb_u32(&b, 0);
 	wb_put(&b, _cmds.p, _cmds.n);
-	VKTRACE("commit cb %llu: %u commands, %zu bytes", _vkid, _count, _cmds.n);
+	if (nreach) {
+		wb_u32(&b, VKMTL_C_TOUCH); wb_u32(&b, (uint32_t)(8 + nreach * 8));
+		wb_u32(&b, (uint32_t)nreach); wb_u32(&b, 0);
+		wb_put(&b, reach, nreach * 8);
+	}
+	free(reach);
+	VKTRACE("commit cb %llu: %u commands, %zu bytes, %zu reached unnamed", _vkid, _count, _cmds.n, nreach);
 	vk_send(VKMTL_CB_COMMIT, b.p, (uint32_t)b.n);
 	free(b.p);
 	pthread_mutex_lock(&_lock);
@@ -1914,18 +1985,15 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 // ---------------------------------------------------------------------------------------------------------
 // Platforms 2 (visionOS): heaps and argument buffers. RealityKit's compositor (and other visionOS system code) makes
 // MTLHeaps and argument encoders from shader reflection; iOS / tvOS / watchOS never did. Without them the device answered
-// nil and the client's MTLSimDriver crashed (backboardd at MTLSimDriver+0xf1c, restarted in a loop).
-
-// A heap hands out ordinary buffers and textures (mtlvk allocates each on its own); its sizes are bookkeeping only.
-@interface VKMTLHeap : VKMTLObject {
-@public
-	MTLHeapDescriptor* _desc;
-	NSUInteger _used;
-}
-@end
+// nil and the client's MTLSimDriver crashed (backboardd at MTLSimDriver+0xf1c, restarted in a loop). VKMTLHeap's
+// interface is above VKMTLCommandBuffer's (useHeap: keeps it).
 
 @implementation VKMTLHeap
-- (void)dealloc { [_desc release]; [super dealloc]; }
+- (void)dealloc { vkr_heap_forget(_key); [_desc release]; [super dealloc]; }
+- (id)vkMade:(id)r {
+	if (r) { ((VKMTLResource*)r)->_heapKey = _key; vkr_heap_add(_key, ((VKMTLResource*)r)->_vkid); }
+	return r;
+}
 - (id<MTLDevice>)device { return (id<MTLDevice>)g_device; }
 - (MTLStorageMode)storageMode { return _desc.storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return _desc.cpuCacheMode; }
@@ -1939,7 +2007,7 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)s { (void)s; return MTLPurgeableStateNonVolatile; }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)o {
 	_used += (len + 4095) & ~(NSUInteger)4095;
-	return [(id<MTLDevice>)g_device newBufferWithLength:len options:o];
+	return [self vkMade:[(id<MTLDevice>)g_device newBufferWithLength:len options:o]];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)o offset:(NSUInteger)off {
 	(void)off; return [self newBufferWithLength:len options:o];
@@ -1948,14 +2016,14 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 	static int n;
 	if (n++ < 200 && d.width >= 1024) VKLOG("heap %p texture %lux%lu f%lu (type %ld heap)", (void*)self, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (long)_desc.type);
 	_used += [(id<MTLDevice>)g_device heapTextureSizeAndAlignWithDescriptor:d].size;
-	return [(id<MTLDevice>)g_device newTextureWithDescriptor:d];
+	return [self vkMade:[(id<MTLDevice>)g_device newTextureWithDescriptor:d]];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d offset:(NSUInteger)off {
 	id<MTLTexture> t = [self newTextureWithDescriptor:d];
 	static int n;
 	if (n++ < 400) VKLOG("heap %p placement texture +%lu %lux%lu f%lu type %lu usage %#lx -> %#llx", (void*)self, (unsigned long)off,
 		(unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.textureType, (unsigned long)d.usage,
-		((VKMTLTexture*)t)->_vkid);
+		t ? ((VKMTLTexture*)t)->_vkid : 0);
 	return t;
 }
 @end
@@ -2071,6 +2139,8 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 @public
 	VKMTLArgumentLayout* _layout;
 	uint8_t* _base;
+	uint64_t _argBuf;          // the argument buffer's id (0: not one of ours) and where the encoder's struct starts
+	NSUInteger _argOff;
 }
 @end
 
@@ -2085,24 +2155,49 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (id)layout { return _layout; }
 - (NSUInteger)encodedLength { return _layout->_length; }
 - (NSUInteger)alignment { return 8; }
-- (void)setArgumentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off { _base = b ? (uint8_t*)[b contents] + off : NULL; }
+- (void)setArgumentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off {
+	_base = b ? (uint8_t*)[b contents] + off : NULL;
+	_argOff = off;
+	_argBuf = 0;
+	if ([(id)b isKindOfClass:[VKMTLBuffer class]]) {
+		((VKMTLBuffer*)b)->_hasArgs = YES;
+		_argBuf = ((VKMTLBuffer*)b)->_vkid;
+	}
+}
 - (void)setArgumentBuffer:(id<MTLBuffer>)b startOffset:(NSUInteger)start arrayElement:(NSUInteger)e {
-	_base = b ? (uint8_t*)[b contents] + start + e * _layout->_length : NULL;
+	[self setArgumentBuffer:b offset:start + e * _layout->_length];
+}
+// x86Sim: which resource slot `i` now reaches (nil: none), for mtlvk's mirrors (vkmtl_reach.h): an argument buffer
+// that a command buffer binds reaches it
+- (void)reach:(id)r atIndex:(NSUInteger)i {
+	NSUInteger o = vk_arg_offset(_layout->_st, i, 0, NULL);
+	if (!_argBuf || o == NSNotFound) return;
+	uint64_t rid = [r isKindOfClass:[VKMTLResource class]] ? ((VKMTLResource*)r)->_vkid : 0;
+	vkr_arg_set(_argBuf, _argOff + o, rid);
 }
 - (void)put:(uint64_t)v atIndex:(NSUInteger)i {
 	NSUInteger o = vk_arg_offset(_layout->_st, i, 0, NULL);
 	if (!_base || o == NSNotFound || o + 8 > _layout->_length) { VKLOG("argument encoder: no slot for index %lu", (unsigned long)i); return; }
 	memcpy(_base + o, &v, 8);
 }
-- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i { [self put:(b ? [b gpuAddress] + off : 0) atIndex:i]; }
+- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
+	[self put:(b ? [b gpuAddress] + off : 0) atIndex:i];
+	[self reach:b atIndex:i];
+}
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained*)b offsets:(const NSUInteger*)o withRange:(NSRange)r {
 	for (NSUInteger k = 0; k < r.length; k++) [self setBuffer:b[k] offset:o[k] atIndex:r.location + k];
 }
-- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { [self put:(t ? [t gpuResourceID]._impl : 0) atIndex:i]; }
+- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+	[self put:(t ? [t gpuResourceID]._impl : 0) atIndex:i];
+	[self reach:t atIndex:i];
+}
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained*)t withRange:(NSRange)r {
 	for (NSUInteger k = 0; k < r.length; k++) [self setTexture:t[k] atIndex:r.location + k];
 }
-- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [self put:(s ? [s gpuResourceID]._impl : 0) atIndex:i]; }
+- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
+	[self put:(s ? [s gpuResourceID]._impl : 0) atIndex:i];
+	[self reach:nil atIndex:i];
+}
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained*)s withRange:(NSRange)r {
 	for (NSUInteger k = 0; k < r.length; k++) [self setSamplerState:s[k] atIndex:r.location + k];
 }
@@ -2169,6 +2264,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor*)d {
 	VKMTLHeap* h = [[VKMTLHeap alloc] init];
 	h->_desc = [d copy];
+	h->_key = vk_new_id();  // a key of its own (never sent: mtlvk has no heap object)
 	return (id<MTLHeap>)h;
 }
 // Metal.framework's own (_MTLDevice: it only parses the reflection data)
@@ -2657,6 +2753,10 @@ static void vk_make_device(void) {
 	uint32_t unified, nl; memcpy(&unified, r + 24, 4); memcpy(&nl, r + 28, 4);
 	d->_unified = unified != 0;
 	d->_name = [[NSString alloc] initWithBytes:r + 32 length:MIN(nl, rs - 32) encoding:NSUTF8StringEncoding];
+	// x86Sim: what mtlvk takes beyond version 1 (an older mtlvk sends nothing here)
+	uint32_t features = 0;
+	if (nl <= rs - 32 && rs - 32 - nl >= 4) memcpy(&features, r + 32 + nl, 4);
+	g_vk_touch = (features & VKMTL_FEATURE_TOUCH) != 0;
 	free(r);
 	// MTLDeviceFeatureProfile: 10001 = Mac2 + Common3 (a non-Apple GPU Mac: no tile shaders/imageblocks).
 	// The client derives its GPU families and limits from this value alone (PROTOCOL.md section 1).
@@ -2664,7 +2764,8 @@ static void vk_make_device(void) {
 	d->_profile = prof ? strtoul(prof, NULL, 0) : 10001;
 	d->_vkid = vk_new_id();
 	g_device = d;
-	VKLOG("device \"%s\" registryID %#llx featureProfile %lu", d->_name.UTF8String, d->_registryID, (unsigned long)d->_profile);
+	VKLOG("device \"%s\" registryID %#llx featureProfile %lu%s", d->_name.UTF8String, d->_registryID, (unsigned long)d->_profile,
+		g_vk_touch ? "" : " (mtlvk takes no reach reports: it copies every mirror)");
 }
 
 id<MTLDevice> VKMTLCreateSystemDefaultDevice(void) {

@@ -447,6 +447,7 @@ static int hwkb_saved(void) {
 // entitlement com.apple.backboardd.setDeviceOrientation, in this binary's __TEXT,__entitlements). iPhone and iPad.
 static int hinge_on;
 static double hinge_deg;
+static int hinge_last_orient;
 static void hinge_pose(void);
 static void post_device_state(double deg);
 static const char* const orient_names[7] = { "unknown", "portrait", "portraitUpsideDown", "landscapeLeft", "landscapeRight",
@@ -483,7 +484,11 @@ static void set_orientation(const char* arg, int rotate) {
 	if (o > 0) { bks_set_orientation(o); slog("orientation -> %d (%s)", o, orient_names[o]); usleep(50000); }
 	note_orientation();
 	// a two-screen phone's relay and device state take the orientation too (a half open landscape pose)
-	if (o > 0 && hinge_on) { hinge_pose(); post_device_state(hinge_deg); }
+	if (o > 0 && hinge_on) {
+		hinge_last_orient = bk_get_orientation ? bk_get_orientation() : o;
+		hinge_pose();
+		post_device_state(hinge_deg);
+	}
 }
 
 // ---- the iPhone Duo's hinge (host/indigohid/hinge.m adds its services beside Apple's SimulatorHID): a hinge moving as a
@@ -556,6 +561,17 @@ static void* hinge_thread(void* arg) {
 		int ms = hinge_stream_ms;
 		usleep((ms > 0 ? ms : 250) * 1000);
 		pthread_mutex_lock(&cmd_mu);
+		// #320: XCUIDevice.shared.orientation changes BackBoardServices orientation directly without going through
+		// simhid.sock. On a two-screen phone, mirror any external orientation change to the hinge relay and CoreMotion.
+		if (platform == P_IOS && load_bks()) {
+			int cur = bk_get_orientation();
+			if (cur >= 1 && cur <= 6 && cur != hinge_last_orient) {
+				hinge_last_orient = cur;
+				note_orientation();
+				hinge_pose();
+				post_device_state(hinge_deg);
+			}
+		}
 		if (ms > 0 && !hinge_moving && hinge_deg > 0.5 && hinge_deg < 179.5) hinge_report(hinge_deg, 0, 2);
 		// the relay has no state until it has all three inputs and locationd starts after this job: the pose and the
 		// angle a few times over the first two minutes

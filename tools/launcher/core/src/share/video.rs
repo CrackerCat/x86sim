@@ -183,6 +183,173 @@ impl Rgb {
     }
 }
 
+/// Reusable BGRA -> I420 scaler with cached sample LUTs and parallel row-band conversion.
+/// Avoids allocating an intermediate RGB24 frame and fresh Y/U/V planes on every encoded frame,
+/// while producing byte-for-byte identical output to `scale(...).i420()`.
+struct I420Scaler {
+    key: (u32, u32, u32, u32, u32, u32),
+    kx: usize,
+    ky: usize,
+    col: Vec<usize>,
+    row: Vec<usize>,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl Default for I420Scaler {
+    fn default() -> Self {
+        Self { key: (0, 0, 0, 0, 0, 0), kx: 0, ky: 0, col: Vec::new(), row: Vec::new(), y: Vec::new(), u: Vec::new(), v: Vec::new() }
+    }
+}
+
+impl I420Scaler {
+    fn prepare(&mut self, f: &Frame, rot: u32, ow: u32, oh: u32) {
+        let key = (f.w, f.h, f.stride, rot % 360, ow, oh);
+        if self.key == key {
+            return;
+        }
+        let (fw, fh, stride) = (f.w as usize, f.h as usize, f.stride as usize);
+        let (ow_, oh_) = (ow as usize, oh as usize);
+        let (uw, uh) = if rot % 180 == 90 { (fh, fw) } else { (fw, fh) };
+        let kx = uw.div_ceil(ow_).clamp(1, 4);
+        let ky = uh.div_ceil(oh_).clamp(1, 4);
+        let axis = |n_out: usize, n_up: usize, k: usize| -> Vec<usize> {
+            let mut v = Vec::with_capacity(n_out * k);
+            for o in 0..n_out {
+                for s in 0..k {
+                    let p = ((o as f64 + (s as f64 + 0.5) / k as f64) * n_up as f64 / n_out as f64) as usize;
+                    v.push(p.min(n_up - 1));
+                }
+            }
+            v
+        };
+        let ux = axis(ow_, uw, kx);
+        let uy = axis(oh_, uh, ky);
+        let (col, row) = match rot % 360 {
+            270 => (ux.iter().map(|&x| (fh - 1 - x) * stride).collect(), uy.iter().map(|&y| y * 4).collect()),
+            90 => (ux.iter().map(|&x| x * stride).collect(), uy.iter().map(|&y| (fw - 1 - y) * 4).collect()),
+            180 => (ux.iter().map(|&x| (fw - 1 - x) * 4).collect(), uy.iter().map(|&y| (fh - 1 - y) * stride).collect()),
+            _ => (ux.iter().map(|&x| x * 4).collect(), uy.iter().map(|&y| y * stride).collect()),
+        };
+        self.key = key;
+        self.kx = kx;
+        self.ky = ky;
+        self.col = col;
+        self.row = row;
+        self.y.resize(ow_ * oh_, 0);
+        self.u.resize((ow_ / 2) * (oh_ / 2), 0);
+        self.v.resize((ow_ / 2) * (oh_ / 2), 0);
+    }
+
+    #[inline(always)]
+    fn sample_rgb(px: &[u8], rows: &[usize], cols: &[usize], n: u32) -> (i32, i32, i32) {
+        if rows.len() == 2 && cols.len() == 2 {
+            let (r0, r1, c0, c1) = (rows[0], rows[1], cols[0], cols[1]);
+            let (o00, o01, o10, o11) = (r0 + c0, r0 + c1, r1 + c0, r1 + c1);
+            let b = px[o00] as u32 + px[o01] as u32 + px[o10] as u32 + px[o11] as u32;
+            let g = px[o00 + 1] as u32 + px[o01 + 1] as u32 + px[o10 + 1] as u32 + px[o11 + 1] as u32;
+            let r = px[o00 + 2] as u32 + px[o01 + 2] as u32 + px[o10 + 2] as u32 + px[o11 + 2] as u32;
+            (((r + 2) >> 2) as i32, ((g + 2) >> 2) as i32, ((b + 2) >> 2) as i32)
+        } else if rows.len() == 1 && cols.len() == 1 {
+            let o = rows[0] + cols[0];
+            (px[o + 2] as i32, px[o + 1] as i32, px[o] as i32)
+        } else {
+            let (mut b, mut g, mut r) = (0u32, 0u32, 0u32);
+            for &ro in rows {
+                for &co in cols {
+                    let o = ro + co;
+                    b += px[o] as u32;
+                    g += px[o + 1] as u32;
+                    r += px[o + 2] as u32;
+                }
+            }
+            let half = n / 2;
+            (((r + half) / n) as i32, ((g + half) / n) as i32, ((b + half) / n) as i32)
+        }
+    }
+
+    fn convert(&mut self, f: &Frame, px: &[u8], rot: u32, ow: u32, oh: u32) {
+        self.prepare(f, rot, ow, oh);
+        let (ow_, oh_) = (ow as usize, oh as usize);
+        let (kx, ky) = (self.kx, self.ky);
+        let n = (kx * ky) as u32;
+        let col = &self.col;
+        let row = &self.row;
+        let ch = oh_ / 2;
+        let cw = ow_ / 2;
+        let threads = if ow_ * oh_ >= 256 * 256 {
+            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).clamp(1, 4)
+        } else {
+            1
+        };
+        let band_ch = ch.div_ceil(threads).max(1);
+        let run_band = |cy0: usize, y_band: &mut [u8], u_band: &mut [u8], v_band: &mut [u8]| {
+            let rows_in_band = u_band.len() / cw;
+            for lcy in 0..rows_in_band {
+                let cy = cy0 + lcy;
+                let y0 = cy * 2;
+                let y1 = y0 + 1;
+                let rows0 = &row[y0 * ky..(y0 + 1) * ky];
+                let rows1 = &row[y1 * ky..(y1 + 1) * ky];
+                let (y_row0, y_row1) = y_band[lcy * 2 * ow_..(lcy * 2 + 2) * ow_].split_at_mut(ow_);
+                let u_row = &mut u_band[lcy * cw..(lcy + 1) * cw];
+                let v_row = &mut v_band[lcy * cw..(lcy + 1) * cw];
+                for cx in 0..cw {
+                    let x0 = cx * 2;
+                    let x1 = x0 + 1;
+                    let cols0 = &col[x0 * kx..(x0 + 1) * kx];
+                    let cols1 = &col[x1 * kx..(x1 + 1) * kx];
+                    let (r00, g00, b00) = Self::sample_rgb(px, rows0, cols0, n);
+                    let (r10, g10, b10) = Self::sample_rgb(px, rows0, cols1, n);
+                    let (r01, g01, b01) = Self::sample_rgb(px, rows1, cols0, n);
+                    let (r11, g11, b11) = Self::sample_rgb(px, rows1, cols1, n);
+                    y_row0[x0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
+                    y_row0[x1] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
+                    y_row1[x0] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
+                    y_row1[x1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
+                    let r = (r00 + r10 + r01 + r11) >> 2;
+                    let g = (g00 + g10 + g01 + g11) >> 2;
+                    let b = (b00 + b10 + b01 + b11) >> 2;
+                    u_row[cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    v_row[cx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                }
+            }
+        };
+        if threads <= 1 {
+            run_band(0, &mut self.y, &mut self.u, &mut self.v);
+        } else {
+            std::thread::scope(|s| {
+                let mut y_rest = self.y.as_mut_slice();
+                let mut u_rest = self.u.as_mut_slice();
+                let mut v_rest = self.v.as_mut_slice();
+                let mut cy0 = 0;
+                while cy0 < ch {
+                    let take = band_ch.min(ch - cy0);
+                    let (yb, yr) = y_rest.split_at_mut(take * 2 * ow_);
+                    let (ub, ur) = u_rest.split_at_mut(take * cw);
+                    let (vb, vr) = v_rest.split_at_mut(take * cw);
+                    y_rest = yr;
+                    u_rest = ur;
+                    v_rest = vr;
+                    let start = cy0;
+                    cy0 += take;
+                    if cy0 >= ch {
+                        run_band(start, yb, ub, vb);
+                    } else {
+                        s.spawn(move || run_band(start, yb, ub, vb));
+                    }
+                }
+            });
+        }
+    }
+
+    fn yuv_slices(&self, ow: u32, oh: u32) -> openh264::formats::YUVSlices<'_> {
+        let (w, h) = (ow as usize, oh as usize);
+        openh264::formats::YUVSlices::new((&self.y, &self.u, &self.v), (w, h), (w, w / 2, w / 2))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {
     H264,
@@ -324,7 +491,9 @@ impl Streamer {
         let kind_add = if which == Screen::Outer { OUTER } else { 0 };
         let mut tgt = target_of(&inst, which, &mut orient);
         let mut ring = Ring::new(&tgt.ring);
+        let mut scaler = I420Scaler::default();
         let mut enc: Option<(openh264::encoder::Encoder, (u32, u32))> = None;
+        let mut bs_buf: Vec<u8> = Vec::new();
         let mut sent_seq = 0u64;
         let mut next_enc = Instant::now();
         let mut last_check = Instant::now();
@@ -387,12 +556,28 @@ impl Streamer {
             let codec = self.key.codec;
             let (max_w, rot) = (self.key.width, tgt.rot);
             let started = Instant::now();
-            let Some((rgb, fseq, t_ns)) = ring.latest_with(|f, px| {
-                let (ow, oh) = out_size(f.w, f.h, rot, max_w);
-                (scale(f, px, rot, ow, oh), f.seq, f.t_ns)
-            }) else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
+            let (ow, oh, fseq, t_ns, jpeg_rgb) = match codec {
+                Codec::H264 => {
+                    let Some((ow, oh, fseq, t_ns)) = ring.latest_with(|f, px| {
+                        let (ow, oh) = out_size(f.w, f.h, rot, max_w);
+                        scaler.convert(f, px, rot, ow, oh);
+                        (ow, oh, f.seq, f.t_ns)
+                    }) else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    (ow, oh, fseq, t_ns, None)
+                }
+                Codec::Jpeg => {
+                    let Some((rgb, fseq, t_ns)) = ring.latest_with(|f, px| {
+                        let (ow, oh) = out_size(f.w, f.h, rot, max_w);
+                        (scale(f, px, rot, ow, oh), f.seq, f.t_ns)
+                    }) else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    (rgb.w, rgb.h, fseq, t_ns, Some(rgb))
+                }
             };
             // Carry the deadline across normal wake-up jitter and scaling time. After a
             // stall, cap the catch-up so consecutive encodes cannot begin back-to-back.
@@ -400,12 +585,13 @@ impl Streamer {
             let t_us = if t_ns > 0 { t_ns / 1000 } else { t0.elapsed().as_micros() as u64 };
             let (pkt, key) = match codec {
                 Codec::Jpeg => {
+                    let rgb = jpeg_rgb.unwrap();
                     let q = [55, 72, 88][self.key.quality.min(2) as usize];
                     (packet(2 + kind_add, true, rgb.w, rgb.h, t_us, &rgb.jpeg(q)), true)
                 }
                 Codec::H264 => {
-                    if enc.as_ref().map(|e| e.1) != Some((rgb.w, rgb.h)) {
-                        enc = new_encoder(rgb.w, rgb.h, self.key.quality, self.key.fps).map(|e| (e, (rgb.w, rgb.h)));
+                    if enc.as_ref().map(|e| e.1) != Some((ow, oh)) {
+                        enc = new_encoder(ow, oh, self.key.quality, self.key.fps).map(|e| (e, (ow, oh)));
                         self.want_key.store(true, Ordering::Relaxed);
                     }
                     let Some((e, _)) = enc.as_mut() else {
@@ -415,8 +601,7 @@ impl Streamer {
                     if self.want_key.swap(false, Ordering::Relaxed) {
                         e.force_intra_frame();
                     }
-                    let (y, u, v) = rgb.i420();
-                    let yuv = openh264::formats::YUVSlices::new((&y, &u, &v), (rgb.w as usize, rgb.h as usize), (rgb.w as usize, rgb.w as usize / 2, rgb.w as usize / 2));
+                    let yuv = scaler.yuv_slices(ow, oh);
                     match e.encode_at(&yuv, openh264::Timestamp::from_millis(t0.elapsed().as_millis() as u64)) {
                         Ok(bs) => {
                             let ft = bs.frame_type();
@@ -425,7 +610,9 @@ impl Streamer {
                                 continue;
                             }
                             let key = matches!(ft, openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I);
-                            (packet(1 + kind_add, key, rgb.w, rgb.h, t_us, &bs.to_vec()), key)
+                            bs_buf.clear();
+                            bs.write_vec(&mut bs_buf);
+                            (packet(1 + kind_add, key, ow, oh, t_us, &bs_buf), key)
                         }
                         Err(_) => {
                             enc = None;
@@ -444,7 +631,7 @@ impl Streamer {
             st.frames += 1;
             st.bytes += len as u64;
             st.last_encode_ms = started.elapsed().as_secs_f64() * 1000.0;
-            st.size = (rgb.w, rgb.h);
+            st.size = (ow, oh);
         }
     }
 }
@@ -454,13 +641,25 @@ fn new_encoder(w: u32, h: u32, quality: u8, fps: u32) -> Option<openh264::encode
     // bits per pixel per second, scaled to the picture: a phone UI at 720 x 1560 gets ~1.5 / 3.5 / 8 Mbit/s
     let bpp = [1.4f64, 3.2, 7.0][quality.min(2) as usize];
     let bps = ((w as f64 * h as f64) / (720.0 * 1560.0) * bpp * 1e6).clamp(400e3, 20e6) as u32;
-    let cfg = EncoderConfig::new()
-        .usage_type(UsageType::ScreenContentRealTime)
+    let threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).clamp(1, 4) as u16;
+    // ScreenContentRealTime runs an expensive intra-block-copy hash search that doubles CPU encode
+    // time on animated/scrolling frames; use CameraVideoRealTime when targeting >30 fps so 60 fps
+    // streams stay well inside the 16.67 ms budget.
+    let usage = if fps > 30 { UsageType::CameraVideoRealTime } else { UsageType::ScreenContentRealTime };
+    let mut cfg = EncoderConfig::new()
+        .usage_type(usage)
         .bitrate(BitRate::from_bps(bps))
         .max_frame_rate(FrameRate::from_hz(fps as f32))
         .rate_control_mode(RateControlMode::Bitrate)
         .skip_frames(false)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(0));
+        .intra_frame_period(IntraFramePeriod::from_num_frames(0))
+        .complexity(Complexity::Low)
+        .num_threads(threads);
+    // OpenH264 only parallelizes across slices; enable multi-slice when multiple threads are available
+    // and the frame is large enough to benefit (keeps tiny streams single-slice).
+    if threads > 1 && w * h >= 256 * 256 {
+        cfg = cfg.max_slice_len(8192);
+    }
     Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg).ok()
 }
 
@@ -475,11 +674,31 @@ pub fn snapshot_jpeg(inst: &Instance, max_w: u32, quality: u8) -> Option<Vec<u8>
     })
 }
 
-/// The newest frame as a full-size PNG, upright
-pub fn snapshot_png(inst: &Instance) -> Option<Vec<u8>> {
+/// A full-size PNG of a frame, upright, with the frame's seq and publish time (CLOCK_REALTIME ns)
+pub struct Snapshot {
+    pub png: Vec<u8>,
+    pub seq: u64,
+    pub t_ns: u64,
+    /// with `fresh` asked: whether the frame was published after the request
+    pub fresh: Option<bool>,
+}
+
+/// The newest frame as a full-size PNG, upright. `fresh`: if no frame was published since this call, waits up to
+/// that long for one (Ring::latest_since)
+pub fn snapshot_png(inst: &Instance, fresh: Option<std::time::Duration>) -> Option<Snapshot> {
     let mut o = 0;
     let t = target(inst, &mut o);
-    Ring::new(&t.ring).latest()?.png(t.rot).ok()
+    let mut ring = Ring::new(&t.ring);
+    let (f, fresh) = match fresh {
+        Some(d) => {
+            let s0 = ring.seq();
+            let f = ring.latest_since(s0, d)?;
+            let after = f.seq > s0;
+            (f, Some(after))
+        }
+        None => (ring.latest()?, None),
+    };
+    Some(Snapshot { png: f.png(t.rot).ok()?, seq: f.seq, t_ns: f.t_ns, fresh })
 }
 
 #[cfg(test)]
@@ -545,6 +764,53 @@ mod tests {
     }
 
     #[test]
+    fn i420_scaler_matches_scale_and_i420_all_rotations() {
+        let (fw, fh, stride) = (66u32, 42u32, 272u32);
+        let f = Frame { w: fw, h: fh, stride, seq: 1, t_ns: 0, bgra: vec![] };
+        let mut px = vec![0u8; (stride * fh) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                let o = (y * stride + x * 4) as usize;
+                px[o] = ((x * 7 + y * 3) & 0xff) as u8;
+                px[o + 1] = ((x * 5 + y * 11) & 0xff) as u8;
+                px[o + 2] = ((x * 13 + y * 2) & 0xff) as u8;
+                px[o + 3] = 255;
+            }
+        }
+        let mut scaler = I420Scaler::default();
+        for rot in [0, 90, 180, 270] {
+            for max_w in [20, 32, 66] {
+                let (ow, oh) = out_size(fw, fh, rot, max_w);
+                let (ey, eu, ev) = scale(&f, &px, rot, ow, oh).i420();
+                scaler.convert(&f, &px, rot, ow, oh);
+                assert_eq!(scaler.y, ey, "Y mismatch rot={rot} {ow}x{oh}");
+                assert_eq!(scaler.u, eu, "U mismatch rot={rot} {ow}x{oh}");
+                assert_eq!(scaler.v, ev, "V mismatch rot={rot} {ow}x{oh}");
+            }
+        }
+    }
+
+    #[test]
+    fn i420_scaler_threaded_odd_sizes_and_padding() {
+        // big enough for the banded (threaded) path; odd framebuffer sizes and a padded stride; a band count that does not
+        // divide the chroma rows; a frame smaller than the 16 px minimum (sampled up)
+        for (fw, fh, pad) in [(601u32, 1303u32, 68u32), (1206, 2622, 0), (777, 501, 4), (10, 7, 12)] {
+            let stride = fw * 4 + pad;
+            let f = Frame { w: fw, h: fh, stride, seq: 1, t_ns: 0, bgra: vec![] };
+            let px: Vec<u8> = (0..(stride * fh) as usize).map(|i| ((i * 2654435761usize) >> 13) as u8).collect();
+            let mut scaler = I420Scaler::default();
+            for rot in [0, 90, 180, 270] {
+                for max_w in [16, 300, 392, 784, 4000] {
+                    let (ow, oh) = out_size(fw, fh, rot, max_w);
+                    let (ey, eu, ev) = scale(&f, &px, rot, ow, oh).i420();
+                    scaler.convert(&f, &px, rot, ow, oh);
+                    assert!(scaler.y == ey && scaler.u == eu && scaler.v == ev, "mismatch {fw}x{fh}+{pad} rot={rot} -> {ow}x{oh}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn h264_encodes_a_key_frame() {
         let rgb = Rgb { w: 64, h: 128, px: (0..64 * 128 * 3).map(|i| (i % 251) as u8).collect() };
         let mut e = new_encoder(64, 128, 1, 30).unwrap();
@@ -557,5 +823,18 @@ mod tests {
         // Annex B with an SPS first (what the page reads the codec string from)
         assert_eq!(&b[..4], &[0, 0, 0, 1]);
         assert_eq!(b[4] & 0x1f, 7);
+
+        // 60 fps high-res path (multi-threaded multi-slice + CameraVideoRealTime) also emits a valid Annex B IDR.
+        let f60 = Frame { w: 512, h: 512, stride: 512 * 4, seq: 1, t_ns: 0, bgra: vec![] };
+        let px60: Vec<u8> = (0..512 * 512 * 4).map(|i| ((i * 17) & 0xff) as u8).collect();
+        let mut scaler = I420Scaler::default();
+        scaler.convert(&f60, &px60, 0, 320, 320);
+        let mut e60 = new_encoder(320, 320, 2, 60).unwrap();
+        e60.force_intra_frame();
+        let bs60 = e60.encode(&scaler.yuv_slices(320, 320)).unwrap();
+        assert_eq!(bs60.frame_type(), openh264::encoder::FrameType::IDR);
+        let b60 = bs60.to_vec();
+        assert_eq!(&b60[..4], &[0, 0, 0, 1]);
+        assert_eq!(b60[4] & 0x1f, 7);
     }
 }

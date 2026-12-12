@@ -666,14 +666,51 @@ fn is_system_app_exe(key: &str) -> bool {
 /// all libraries (hot::rank: most programs first) and cut each library's hot list at that line, instead of leaving
 /// whole libraries out at build time. The training set may keep growing (every boot adds .live blocks); what grows
 /// is its tail of blocks one program ran, and that tail is what stays out. Returns whether anything was cut.
+///
+/// #318: app-tier chunks are translated whole and can be huge (e.g., an unstripped Swift debug dylib whose 12x
+/// estimate exceeds 1 GB). Never let app chunks starve the system hot set below 80% of what fits without them:
+/// drop the largest app chunks first so the app falls back to live JIT while system frameworks stay AOT.
 fn trim_to_slab(chunks: &mut Vec<PlanChunk>) -> bool {
     let room = (SLAB_MB - FULL_LIVE_ROOM_MB - 8) << 20;
-    let total: u64 = chunks.iter().map(|c| c.want).sum();
+    let mut total: u64 = chunks.iter().map(|c| c.want).sum();
     if std::env::var_os("X86SIM_AOT_DEBUG").is_some() {
         eprintln!("trim_to_slab: chunks want {} MB of {} MB ({} chunks)", total >> 20, room >> 20, chunks.len());
     }
     if total <= room {
         return false;
+    }
+    let mut dropped_apps = false;
+    let mut sys_fixed = 0u64;
+    let mut sys_hot = 0u64;
+    let mut app_want = 0u64;
+    for c in chunks.iter() {
+        if c.src.kind == Kind::App {
+            app_want = app_want.saturating_add(c.want);
+        } else if whole_static(c) || c.hot.is_empty() {
+            sys_fixed = sys_fixed.saturating_add(c.want);
+        } else {
+            let hb = c.est_hot.saturating_add(c.est_hot / 8);
+            sys_hot = sys_hot.saturating_add(hb);
+            sys_fixed = sys_fixed.saturating_add(c.want.saturating_sub(hb));
+        }
+    }
+    let sys_floor = room.saturating_sub(sys_fixed).min(sys_hot) * 4 / 5;
+    while app_want > 0 && room.saturating_sub(sys_fixed.saturating_add(app_want)) < sys_floor {
+        let Some((idx, _)) = chunks.iter().enumerate().filter(|(_, c)| c.src.kind == Kind::App).max_by_key(|(_, c)| c.want) else {
+            break;
+        };
+        let gone = chunks.remove(idx);
+        app_want = app_want.saturating_sub(gone.want);
+        dropped_apps = true;
+        eprintln!(
+            "x86sim-aot: skipping oversized app chunk {} ({} MB est.) to keep the system hot set in the slab; runs live",
+            gone.src.name,
+            gone.want >> 20
+        );
+    }
+    total = chunks.iter().map(|c| c.want).sum();
+    if total <= room {
+        return dropped_apps;
     }
     // fixed part: app chunks (translated whole) and each library slot's alignment / margin over its blocks' bytes
     let mut fixed = 0u64;
@@ -688,7 +725,7 @@ fn trim_to_slab(chunks: &mut Vec<PlanChunk>) -> bool {
             continue;
         }
         per[i] = c.est_hot as f64 / c.hot.len() as f64 * 9.0 / 8.0;
-        fixed += c.want - c.est_hot - c.est_hot / 8;
+        fixed += c.want.saturating_sub(c.est_hot + c.est_hot / 8);
         cand.extend(c.hot.iter().map(|h| (h.1, i as u32)));
     }
     cand.sort_unstable_by_key(|&(r, i)| (std::cmp::Reverse(r), i));
@@ -2702,5 +2739,45 @@ mod tests {
         // the prefix itself need not exist (Darling makes it), its directory must
         assert_eq!(c.test_prefix, scratch().join("a64testprefix"));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// #318: an oversized whole-translated app chunk must be skipped instead of starving the system hot set
+    #[test]
+    fn trim_to_slab_drops_oversized_app_instead_of_evicting_system_hot_set() {
+        let mb = 1u64 << 20;
+        let mk_sys = |name: &str, est_mb: u64| PlanChunk {
+            src: Source { name: name.into(), kind: Kind::Cache, ident: "id".into(), addr: 0x1000, ranges: vec![], code_bytes: est_mb * mb },
+            key: name.into(),
+            hot: (0..1000u64).map(|i| (i * 4, 2)).collect(),
+            est_hot: est_mb * mb,
+            est_full: est_mb * mb,
+            want: (est_mb * mb * 9 / 8) + (64 << 10),
+            feature: None,
+            placed_path: None,
+            foreign: false,
+        };
+        let mk_app = |name: &str, est_mb: u64| PlanChunk {
+            src: Source { name: name.into(), kind: Kind::App, ident: "app".into(), addr: 0x2000, ranges: vec![], code_bytes: (est_mb / 12).max(1) * mb },
+            key: name.into(),
+            hot: vec![],
+            est_hot: 0,
+            est_full: est_mb * mb,
+            want: est_mb * mb,
+            feature: None,
+            placed_path: None,
+            foreign: false,
+        };
+
+        // Case 1: 1200 MB of system hot code + 1500 MB debug app dylib -> app dropped, system hot set kept intact
+        let mut chunks = vec![mk_sys("UIKitCore", 600), mk_sys("SwiftUI", 600), mk_app("Containers/Bundle/Application/X/MyApp.app/MyApp.debug.dylib", 1500)];
+        assert!(trim_to_slab(&mut chunks));
+        assert!(!chunks.iter().any(|c| c.src.kind == Kind::App), "oversized debug dylib should be skipped");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.iter().map(|c| c.hot.len()).sum::<usize>(), 2000);
+
+        // Case 2: 1200 MB system hot code + small 120 MB app -> both fit beside each other
+        let mut small = vec![mk_sys("UIKitCore", 600), mk_sys("SwiftUI", 600), mk_app("Containers/Bundle/Application/Y/Small.app/Small", 120)];
+        assert!(!trim_to_slab(&mut small));
+        assert!(small.iter().any(|c| c.src.kind == Kind::App), "small app should remain in the slab");
     }
 }

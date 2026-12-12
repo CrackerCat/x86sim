@@ -53,7 +53,8 @@ Layout (little-endian), written by simfb in SFBSwapchainSwapSubmit's copy:
       as a reader comes back) instead of copying frames no one reads. held u64 at 56: 1 while it holds one; a reader
       that finds it set after its stamp waits (<= 0.25 s) for that frame before reading pixels.
 simfb writes a slot other than the latest, then sets its slot seq and the header's latest/seq. A reader copies the
-latest slot and checks the slot's seq is unchanged afterwards (it only changes once nslots-1 newer frames came).
+latest slot and checks the slot's seq is unchanged afterwards (it only changes once nslots-1 newer frames came, or
+when the idle trim gives the slot back); the seq words are read as atomics, the check after an acquire fence.
 Fallback: the old framebuffer.bgra file ({w, h, stride, seq} + rows), which simfb still writes every 2 s.
 ```
 
@@ -65,8 +66,20 @@ so the statistics stay at 192.
 republished at most once a second (its seq and time only), for readers waiting on a newer frame.
 
 **Idle trim.** After `SIMFB_RING_IDLE_MS` (default 1500; 0 = never) without a new frame, the slots other than the
-latest are given back to the system (`MADV_REMOVE` on the tmpfs range; a later write takes new zeroed pages). A
-still screen costs one frame of shared memory per display.
+latest are given back to the system (`MADV_REMOVE` on the tmpfs range; a later write takes new zeroed pages). Their
+slot records' seq is set to 0 first, so a reader still on one of them sees it rewritten instead of taking zeroed rows.
+A still screen costs one frame of shared memory per display.
+
+**Watchdog copies.** A present whose GPU work has not completed after 1 s is copied anyway (statistics: watchdog);
+once that work completes, simfb copies the same present again if it is still the display's newest, so the ring does
+not keep a frame read before or while the GPU wrote it.
+
+**Frame age and fresh frames.** A slot's seq and `time_ns` say which frame a reader got and when it was published:
+`x86sim screenshot --json` prints them (`seq`, `time_ns`, `age_ms`), the MCP `screenshot` puts them in its caption,
+and the hub's `/api/phones/<id>/screenshot.png` sends `X-Frame-Seq` and `X-Frame-Time`. Asked for a fresh frame
+(`--fresh[=MS]`, MCP `fresh`, `?fresh[=MS]`), the reader notes the header's seq when asked and, if no newer frame is
+published by the time it reads, waits up to MS (default 1000) for one (`Ring::latest_since`); it says whether one
+came (`fresh`, `X-Frame-Fresh`). A still screen publishes nothing: then it is the newest frame, not newer.
 
 **Wakeups (version 2).** After each publish simfb calls Linux `futex(FUTEX_WAKE)` on the low 32 bits of the
 header's `seq` (offset 32; a shared futex, the page is a `/dev/shm` file; Darling processes make Linux syscalls

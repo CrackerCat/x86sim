@@ -157,11 +157,12 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"phone": phone, "button": {"type": "string"}, "ms": {"type": "integer"}, "after": after}, "required": ["button"]}},
         {"name": "sim_keyboard", "description": "Apple Simulator's I/O > Keyboard. software: on / off / toggle the on-screen keyboard while a hardware keyboard is connected (Toggle Software Keyboard, Cmd-K; it shows while a text field is focused). hardware: connect / disconnect / toggle the simulated hardware keyboard (Connect Hardware Keyboard, Shift-Cmd-K; disconnected, the software keyboard shows on every focus as on a device; kept across boots, also for a device that is off). status: both states. Typing (type, key) works either way; snapshot lists the keyboard's keys (role key) while it is up. Answers with the screen.",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "keyboard": {"type": "string", "enum": ["software", "hardware", "status"]}, "action": {"type": "string", "enum": ["on", "off", "toggle", "connect", "disconnect"]}, "after": after}, "required": ["keyboard"]}},
-        {"name": "screenshot", "description": "The screen as an image (PNG), upright. Default scale: one pixel per point, so positions match the snapshot's coordinates; scale=1 for full device pixels, 2 for half, etc. (a divisor). marks=true: every element of a fresh snapshot outlined with its @ref beside it (marks=actionable: only controls, links, fields, icons and [ocr] text), the snapshot's text alongside, for working from the image; ocr=true marks the whole screen's text read from pixels too. target=@e3 (or id:..., or text): only that element, cropped with a margin; region=[x, y, width, height] in points: only that part of the screen. path: also write the picture to a file. format=jpeg (quality 1-100, default 80): a smaller picture for photos and games. It is the newest frame; right after an action (yours or anyone's input within 1.5 s) it first waits for the screen to settle (up to 1.5 s); settle=true always waits, settle=false never does.",
+        {"name": "screenshot", "description": "The screen as an image (PNG), upright. Default scale: one pixel per point, so positions match the snapshot's coordinates; scale=1 for full device pixels, 2 for half, etc. (a divisor). marks=true: every element of a fresh snapshot outlined with its @ref beside it (marks=actionable: only controls, links, fields, icons and [ocr] text), the snapshot's text alongside, for working from the image; ocr=true marks the whole screen's text read from pixels too. target=@e3 (or id:..., or text): only that element, cropped with a margin; region=[x, y, width, height] in points: only that part of the screen. path: also write the picture to a file. format=jpeg (quality 1-100, default 80): a smaller picture for photos and games. It is the newest frame; right after an action (yours or anyone's input within 1.5 s) it first waits for the screen to settle (up to 1.5 s); settle=true always waits, settle=false never does. fresh=true (or a number of ms, default 1000): if no frame was published since the call came, wait that long for one (a still screen publishes none: then the newest). The caption gives the frame's number and age, and with fresh whether it came after the call.",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "scale": {"type": "integer"}, "marks": {"type": ["boolean", "string"], "description": "true | actionable"}, "target": {"type": "string"}, "ocr": {"type": "boolean"}, "path": {"type": "string", "description": "also save the picture to this file on this machine (the answer names it)"},
             "format": {"type": "string", "enum": ["png", "jpeg"]}, "quality": {"type": "integer", "minimum": 1, "maximum": 100},
             "region": {"type": "array", "items": {"type": "number"}, "description": "[x, y, width, height] in points"},
-            "settle": {"type": "boolean", "description": "wait for the screen to stand still first (default: only right after an action)"}}}},
+            "settle": {"type": "boolean", "description": "wait for the screen to stand still first (default: only right after an action)"},
+            "fresh": {"type": ["boolean", "integer"], "description": "wait for a frame published after this call (true: up to 1000 ms; a number: ms)"}}}},
         {"name": "open_url", "description": "Open a URL (web page in Safari, deep link, prefs:/settings link) as simctl openurl, and answer with the screen.",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "url": {"type": "string"}, "after": after}, "required": ["url"]}},
         {"name": "app_terminate", "description": "Stop a running app by bundle id (simctl terminate) and answer with the screen; an app that is not running is said so in a line (not an error).",
@@ -787,6 +788,14 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
                 "jpeg" | "jpg" => Some(a["quality"].as_u64().unwrap_or(80).clamp(1, 100) as u8),
                 f => anyhow::bail!("format {f:?}: png or jpeg"),
             };
+            // fresh: a frame published after the call came (GitHub #309: a frame from before what a test just saw
+            // change), as far as one comes within the time; its seq is taken before the settle below
+            let fresh = match &a["fresh"] {
+                Value::Bool(true) => Some(1000),
+                Value::Number(n) => n.as_u64(),
+                _ => None,
+            };
+            let since = fresh.map(|ms| (ax::frame_seq(&inst), std::time::Duration::from_millis(ms)));
             // a stable frame: what an action or setting just changed, not the frame before it. Only after an action
             // (settle=true: always; false: never): a game's screen never stands still, and waiting for it made every
             // shot of one take the whole 1.5 s
@@ -815,13 +824,26 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
                     None => save_as(png, caption, "image/png"),
                 }
             };
-            if let Some(t) = a["target"].as_str().filter(|t| !t.is_empty()) {
+            // the frame the picture is of: the screen's or a region's; with fresh, waited for first (the element and
+            // marks pictures then read the newest again: this one or newer)
+            let target = a["target"].as_str().filter(|t| !t.is_empty());
+            let frame = if since.is_some() || (target.is_none() && marks.is_none()) { Some(ax::newest_frame(&inst, since)?) } else { None };
+            let note = frame.as_ref().map(|f| {
+                let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64).saturating_sub(f.t_ns) / 1_000_000;
+                format!(", frame {} ({age} ms old{})", f.seq, match since {
+                    Some((s0, _)) if f.seq > s0 => ", published after this call".to_string(),
+                    Some((_, t)) => format!(", none newer came within {} ms", t.as_millis()),
+                    None => String::new(),
+                })
+            });
+            let note = note.unwrap_or_default();
+            if let Some(t) = target {
                 let (png, w, h, e) = x86sim_core::marks::element_shot(&inst, t, div)?;
-                return save(&png, format!("{} @{} {} {}, {w}x{h} px", inst.name, e.r, e.role, e.label.as_deref().unwrap_or("")));
+                return save(&png, format!("{} @{} {} {}, {w}x{h} px{note}", inst.name, e.r, e.role, e.label.as_deref().unwrap_or("")));
             }
             if let Some(m) = marks {
                 let (png, w, h, n, snap) = x86sim_core::marks::marked(&inst, m, div, a["ocr"].as_bool().unwrap_or(false))?;
-                return save(&png, format!("{} screen, {w}x{h} px, {n} marks\n{}", inst.name, snap.text()));
+                return save(&png, format!("{} screen, {w}x{h} px, {n} marks{note}\n{}", inst.name, snap.text()));
             }
             let region = match a["region"].as_array() {
                 Some(r) => {
@@ -832,9 +854,10 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
                 None => None,
             };
             // the whole screen or a region: encoded once, as asked
-            let (rgb, w, h) = ax::screenshot_rgb(&inst, div, region)?;
+            let frame = frame.ok_or_else(|| anyhow::anyhow!("{}: no frame", inst.name))?;
+            let (rgb, w, h) = ax::screenshot_rgb_of(&inst, &frame, div, region)?;
             let what = region.map(|r| format!("region {r:?}")).unwrap_or_else(|| "screen".into());
-            let caption = format!("{} {what}, {w}x{h} px", inst.name);
+            let caption = format!("{} {what}, {w}x{h} px{note}", inst.name);
             return match jpeg {
                 Some(q) => save_as(&ax::jpeg_rgb(&rgb, w, h, q)?, caption, "image/jpeg"),
                 None => save_as(&ax::png_rgb(&rgb, w, h)?, caption, "image/png"),

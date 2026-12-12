@@ -103,11 +103,11 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // on demand; remindd's RunAtLoad becomes on demand in mksimdevice): the Contacts, Calendar and Reminders stores, which a
 // Mac's simulator serves. Without them CNContactStore.execute failed (CNErrorDomain 1 "Communication Error") and EventKit
 // answered notDetermined despite a TCC grant, where Apple's simulator saves and fetches (tests/apps/sdkcov P4_People.swift).
-// gamed (all four platforms) and gamesaved (iOS, visionOS; on demand, sdkcov P2): Game Center and GameSave, which a Mac's
+// gamed (all four platforms; feature "gamecenter", off in lean, #308) and gamesaved (iOS, visionOS; on demand, sdkcov P2): Game Center and GameSave, which a Mac's
 // simulator serves. Without gamed GKLocalPlayer's authenticateHandler failed at once (GKError 6) and the leaderboard /
 // achievement loads with GKError 3 (communicationsFailure), where Apple's simulator never calls the handler back without
 // an account and answers the loads with notAuthenticated (6) (tests/apps/sdkcov P2_Games.swift).
-// homed (iOS, tvOS, visionOS, on demand, sdkcov P5; the watch runtime has it only for Nano alt accounts): HomeKit's
+// homed (iOS, tvOS, visionOS, on demand, sdkcov P5; feature "homekit", off in lean, #308; the watch runtime has it only for Nano alt accounts): HomeKit's
 // daemon. Without it HMHomeManager never reported its homes (no homeManagerDidUpdateHomes in 20 s); with it the answers
 // are Apple's simulator's: 0 homes, addHome refused with HMError 2040 (tests/apps/sdkcov P5_Home.swift).
 // linkd (all four platforms, on demand, sdkcov P7): App Intents' daemon. Without it IntentDonationManager.donate
@@ -132,7 +132,7 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // videosubscriptionsd (iOS, tvOS, visionOS; on demand, sdkcov P9): VideoSubscriberAccount's daemon
 // (com.apple.VideoSubscriberAccount.videosubscriptionsd), in Apple's simulators. Without it VSUserAccountManager's
 // updateUserAccount failed at lookup (NSCocoaErrorDomain 4099), where Apple's simulator connects (4097).
-// managedappdistributiond (iOS, on demand, sdkcov P9): MarketplaceKit's daemon (com.apple.managedappdistributiond.xpc).
+// managedappdistributiond (iOS, on demand, sdkcov P9; feature "marketplace", off in lean, #308): MarketplaceKit's daemon (com.apple.managedappdistributiond.xpc).
 // Without it AppDistributor.current failed at once (error Unknown) and eligibilityRegion was nil, where Apple's
 // simulator never answers either for a simctl-installed app (P4_Commerce.swift func:MarketplaceKit). Once an app install
 // (applicationRegistered) or a client wakes it, it exits 0 at once and launchd starts it again every ~10 s (~0.15 s CPU
@@ -267,9 +267,10 @@ fn ours(platform: &str, hostdir: &str, fm: bool, hid: bool) -> Vec<String> {
         v.push(format!("com.x86sim.nisimhost={}|mach:com.apple.CoreSimulator.NearbyInteraction", h("nisimhost")));
     }
     v.push(format!("com.x86sim.fseventsd={}|mach:com.apple.FSEvents", h("fseventsd")));
-    // Input: Apple's SimulatorHID (from the user's Xcode.xip, x86sim ctl applesim; mksimdevice points backboardd at
-    // it) registers at IndigoHIDRegistrationPort, which host/indigohid holds (started by that registration) as a Mac's
-    // SimulatorKit does; it turns <data>/simhid.sock's lines into Apple's Indigo messages (docs/protocols/SIMHID.md)
+    // Input with Apple's SimulatorHID (from the user's Xcode.xip, x86sim ctl applesim; mksimdevice points backboardd at
+    // it): it registers at IndigoHIDRegistrationPort, which host/indigohid holds (started by that registration) as a
+    // Mac's SimulatorKit does; it turns <data>/simhid.sock's lines into Apple's Indigo messages (docs/protocols/SIMHID.md).
+    // x86Sim's own SimulatorHID (host/simhid, the fallback) listens on simhid.sock itself: no job then.
     if hid {
         v.push(format!("com.x86sim.indigohid={}|mach:IndigoHIDRegistrationPort|mach:com.x86sim.indigohid.port", h("indigohid")));
     }
@@ -524,5 +525,27 @@ mod tests {
             assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.ShortcutsUI".into()), "{p}");
         }
         assert!(!list("tvos", "arm64-tvos", "std", false, false).contains(&"com.apple.ShortcutsUI".into()));
+    }
+
+    /// #308: what the lean feature set leaves out of a boot, and what it keeps on purpose
+    #[test]
+    fn lean_drops() {
+        let dev = std::env::temp_dir().join(format!("x86sim-jobs-lean-{}", std::process::id()));
+        std::fs::create_dir_all(&dev).unwrap();
+        crate::features::apply_preset(&dev, "lean").unwrap();
+        let f = features(&dev);
+        for j in ["com.apple.homed", "com.apple.gamed", "com.apple.managedappdistributiond", "com.apple.PosterBoard", "com.apple.campo"] {
+            assert!(f.drop.contains(&j.to_string()), "{j} {:?}", f.drop);
+        }
+        // assistantd: the keyboard's (dictation availability); searchd: Files' (still on); sharingd, iconservicesagent,
+        // diagnosticd: no feature's
+        for j in ["com.apple.assistantd", "com.apple.searchd", "com.apple.sharingd", "com.apple.iconservices.iconservicesagent", "com.apple.diagnosticd"] {
+            assert!(!f.drop.contains(&j.to_string()), "{j}");
+        }
+        assert_eq!(crate::features::preset_of(&crate::features::load(&dev)).as_deref(), Some("lean"));
+        // the defaults (full) keep all three
+        crate::features::apply_preset(&dev, "full").unwrap();
+        assert!(!features(&dev).drop.iter().any(|j| j == "com.apple.homed" || j == "com.apple.gamed" || j == "com.apple.managedappdistributiond"));
+        std::fs::remove_dir_all(&dev).unwrap();
     }
 }

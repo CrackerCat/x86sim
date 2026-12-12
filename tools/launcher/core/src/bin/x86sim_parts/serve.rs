@@ -323,6 +323,8 @@ fn run(opts: Options, phone: Option<String>, open: bool) {
     let mut opts = opts;
     opts.listen = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let tunnels = std::mem::take(&mut opts.tunnels);
+    // #308: the hub's tick, its pages' polls and the pools' status take one /proc scan a second between them
+    x86sim_core::instance::share_scans(std::time::Duration::from_secs(1));
     let srv = share::server::Server::new(opts, port);
     srv.write_state();
     unsafe {

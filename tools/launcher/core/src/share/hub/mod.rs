@@ -55,6 +55,7 @@ struct Sizes {
     map: HashMap<PathBuf, u64>,
 }
 
+/// A setup step that runs on its own (installing Darling, taking Apple's simulator parts): its last line and result
 #[derive(Default)]
 struct Darling {
     installing: bool,
@@ -76,6 +77,8 @@ pub struct Hub {
     sizes: Arc<Mutex<Sizes>>,
     catalogue: Arc<Mutex<(Option<Vec<host::Catalogue>>, bool)>>,
     darling: Arc<Mutex<Darling>>,
+    /// Setup's Apple's simulator parts step (optional): the parts taken from a file on this machine (issue #312)
+    applesim: Arc<Mutex<Darling>>,
     checks: Arc<Mutex<(Option<Vec<crate::setup::Check>>, bool)>>,
     pools_busy: Arc<Mutex<HashSet<String>>>,
     /// messages for the page's toasts, numbered
@@ -124,8 +127,11 @@ impl Hub {
         {
             let mut a = self.aot();
             a.auto_off = !hub.aot_auto;
-            // the versions to keep pre-translated: a new or removed one is checked soon
-            if in_use {
+            // the versions to keep pre-translated: a new or removed one is checked soon (every 10 s: host::runtimes reads
+            // every runtime's profile, #308)
+            static RT_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if in_use && now_s().saturating_sub(RT_LAST.load(Ordering::Relaxed)) >= 10 {
+                RT_LAST.store(now_s(), Ordering::Relaxed);
                 let present: Vec<PathBuf> = host::runtimes().into_iter().filter(|r| r.present).map(|r| r.root).collect();
                 if present != a.runtimes {
                     if !a.runtimes.is_empty() {
@@ -139,6 +145,13 @@ impl Hub {
         if !in_use {
             return;
         }
+        // #308: what follows (a phone that stopped, a stalled first boot) is looked at every 5 s, not every second:
+        // each look is a scan of every process on the host, kept up for 10 minutes after the last page closed
+        static ST_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if now_s().saturating_sub(ST_LAST.load(Ordering::Relaxed)) < 5 {
+            return;
+        }
+        ST_LAST.store(now_s(), Ordering::Relaxed);
         let sts = srv.devices.statuses();
         let running: HashSet<String> = sts.iter().filter(|s| s.phase != instance::Phase::Off).map(|s| s.id.clone()).collect();
         {
@@ -269,7 +282,12 @@ pub fn handle(srv: &Arc<Server>, req: &mut Req, g: &Grant, seg: &[&str]) -> Opti
         (_, ["api", "hub", ..]) if !owner => err(403, "the server's owner only"),
         (_, ["api", "hub", rest @ ..]) => {
             hub.seen.store(now_s(), Ordering::Relaxed);
-            route(srv, req, rest)
+            // a page's poll (GET) only shows: it may take the shared /proc snapshot; an action (POST) scans afresh
+            if m == "GET" {
+                instance::showing(|| route(srv, req, rest))
+            } else {
+                route(srv, req, rest)
+            }
         }
         // device administration (the desktop launcher's rename / remove / clone / erase / Advanced): owner only
         ("POST", ["api", "phones", id, act @ ("rename" | "remove" | "clone" | "erase" | "settings" | "install")]) if owner => {
@@ -666,6 +684,37 @@ fn route(srv: &Arc<Server>, req: &mut Req, seg: &[&str]) -> Answer {
                     });
                     ok(json!({"installing": true}))
                 }
+                // Apple's simulator parts (Setup, optional) from an Xcode.xip, Xcode.app or XcodeSystemResources.pkg on
+                // this machine (it reads the file named: this machine's own browser only)
+                "applesim" => {
+                    if !local_browser(req) {
+                        return err(403, "from this machine's own browser only");
+                    }
+                    let p = PathBuf::from(b["path"].as_str().unwrap_or("").trim());
+                    if p.as_os_str().is_empty() {
+                        return err(400, "path");
+                    }
+                    if !p.exists() {
+                        return err(400, format!("{} isn't there", p.display()));
+                    }
+                    let mut a = hub.applesim.lock().unwrap();
+                    if a.installing {
+                        return ok(json!({}));
+                    }
+                    *a = Darling { installing: true, ..Default::default() };
+                    drop(a);
+                    let (st, checks) = (hub.applesim.clone(), hub.checks.clone());
+                    std::thread::spawn(move || {
+                        let mut say = |s: &str| st.lock().unwrap().line = s.to_string();
+                        let r = crate::applesim::extract(&p, &[], &mut say).map_err(|e| format!("{e:#}"));
+                        let mut g = st.lock().unwrap();
+                        g.result = Some(r);
+                        g.installing = false;
+                        drop(g);
+                        checks.lock().unwrap().0 = None;
+                    });
+                    ok(json!({}))
+                }
                 "runtime" => {
                     let p = b["path"].as_str().unwrap_or("").trim();
                     if p.is_empty() {
@@ -961,8 +1010,15 @@ fn setup_view(hub: &Hub) -> Value {
         let st = crate::desktop::state();
         json!({"state": match st { crate::desktop::State::Installed => "installed", crate::desktop::State::Foreign => "foreign", crate::desktop::State::Absent => "absent" }, "path": crate::desktop::entry_path()})
     });
+    let parts = crate::applesim::problem(None);
+    let ap = hub.applesim.lock().unwrap();
+    let applesim = json!({"ok": parts.is_none(), "problem": parts, "taking": ap.installing, "line": ap.line, "error": ap.result.as_ref().and_then(|r| r.as_ref().err()),
+        "detail": match (crate::applesim::version(), crate::applesim::origin()) { (Some(v), Some(o)) => format!("CoreSimulator {v} · {o}"), _ => String::new() }});
+    drop(ap);
     json!({
-        "checks": checks.map(|c| c.into_iter().filter(|c| c.name != "Darling").collect::<Vec<_>>()),
+        // Darling and the simulator parts have steps of their own
+        "checks": checks.map(|c| c.into_iter().filter(|c| c.name != "Darling" && c.name != "Apple's simulator parts").collect::<Vec<_>>()),
+        "applesim": applesim,
         "darling": {"ready": ready, "outdated": matches!(ds, crate::setup::DarlingState::Outdated { .. }), "detail": detail, "tip": tip,
             "can_install": crate::setup::appimage().is_some(), "installing": d.installing, "line": d.line,
             "error": d.result.as_ref().and_then(|r| r.as_ref().err())},

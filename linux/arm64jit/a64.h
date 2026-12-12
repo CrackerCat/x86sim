@@ -93,6 +93,10 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     int dbg_reason = 0, dbg_sig = 0;
     u64 dbg_info[3]{};  // Mach exception type, code, subcode
     bool dbg_reported = false, dbg_step_pending = false;
+    // the guest fault whose handler is running on this thread (guest_fault_now): a re-raise from inside it is reported
+    // with it (x86sim#305: the handler of a fault re-raised it and the log had only "signal 11 sent by pid N")
+    int fault_sig = 0;
+    u64 fault_pc = 0, fault_addr = 0;
     std::unique_ptr<Dynarmic::A64::Jit> dbg_aux;  // single steps inside a nested call (this Jit is in Run())
 
     GuestThread();
@@ -278,8 +282,16 @@ bool guest_sync_signal(GuestThread &t, int dsig, int dcode, u64 addr, u64 pc, u6
 // guest's handler now, from the Linux SIGSEGV/SIGBUS handler, on the interrupted stack.
 // 0: no handler that may run; 1: it returned with the context unchanged (retry the access); 2: it changed the context
 // (now in the Jit state; translated code must leave Run(), see host.cpp).
-// need_alt: a guest stack overflow (only an SA_ONSTACK handler with a sigaltstack can run).
-int guest_fault_now(GuestThread &t, int dsig, int dcode, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt);
+// need_alt: a guest stack overflow (only an SA_ONSTACK handler with a sigaltstack can run). host_sig / host_code: the
+// Linux fault's (for the report: SEGV_MAPERR / SEGV_ACCERR / SIGBUS).
+int guest_fault_now(GuestThread &t, int dsig, int dcode, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt,
+                    int host_sig, int host_code);
+// Fault report (host.cpp, x86sim#305): where addr is (its /proc/self/maps line, or the unmapped gap and its neighbours),
+// which guest thread's stack or stack guard it is in or just below, and this thread's stack, sp and RLIMIT_STACK.
+void fault_addr_report(GuestThread &t, u64 addr, bool write, int host_sig, int host_code);
+void note_freed_guest_stack(u64 lo, u64 hi, int tid);  // a guest stack unmapped (the report names it)
+// for_each_guest_thread for a fault report (signals.cpp): only if the registry's lock is free (never waits); false if not
+bool try_each_guest_thread(void (*fn)(GuestThread *, void *), void *arg);
 u64 guest_fault_pc(GuestThread &t, u64 block_pc, u64 addr, bool write);  // the access in the block that faulted
 bool in_elf_code(u64 rip);
 std::optional<uint32_t> guest_code_word(u64 a);  // jit.cpp: a code word, nullopt if not readable
@@ -315,8 +327,9 @@ struct StubLib { std::string install_name; int fd = -1; size_t size = 0; std::st
 // Builds the arm64 stub dylib for one host library (exports from the cache placeholder's export trie).
 StubLib build_stub_dylib(const std::string &install_name, const std::vector<std::string> &exports);
 // addrs (optional): each export's unslid address (the cache is mapped at its fixed address), ~0 for re-exports.
+// An image not in the cache is fatal unless `optional` (then: no exports, text_lo / text_hi left as they were).
 std::vector<std::string> cache_exports(const std::string &cache_path, const std::string &image, std::vector<u64> *addrs = nullptr,
-                                       u64 *text_lo = nullptr, u64 *text_hi = nullptr);
+                                       u64 *text_lo = nullptr, u64 *text_hi = nullptr, bool optional = false);
 // Native malloc (malloc.cpp): replaces libsystem_malloc's exports in the mapped cache with thunks to Darling's malloc.
 void native_malloc_prepare(const std::string &cache_path);  // before dyld_sim maps the cache: reads the exports
 void native_malloc_install();  // from ___libkernel_init: patches the mapped cache text

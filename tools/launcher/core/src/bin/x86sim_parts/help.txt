@@ -126,9 +126,11 @@ Agents (read the screen as text, act on elements; same core as the MCP server's 
 
 Display and input
   view [DEVICE]        the same as open: the device in the hub
-  screenshot [out.png] [divisor]
+  screenshot [out.png] [divisor] [--fresh[=MS]] [--json]
                        newest frame as PNG (default ./x86sim-<time>.png, full size; an open iPhone Duo: its inner
-                       screen, upright)
+                       screen, upright); --fresh: if no frame came since the command started, waits up to MS (default
+                       1000, at most 10000) for one; --json: the file, the frame's seq and publish time (time_ns, age_ms) and, with
+                       --fresh, whether it came after the start ("fresh")
   screenshot [out.png] --scale N | --marks [actionable] | --target TARGET [--scale N]
                        the screen in use, upright as the front app stands, N times smaller (default: in points); every
                        element outlined with its @ref (actionable: controls and [ocr] text only); or one element cropped

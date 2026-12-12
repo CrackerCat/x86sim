@@ -158,7 +158,17 @@ fn Root(me: Me) -> Element {
         }
         let mut seen = 0u64;
         let mut first = true;
+        // a hidden tab asks every 30 s (#308: each answer is a look at every process on the host); still often enough
+        // that the hub stays "in use" (its upkeep runs) and its messages wait for the tab
+        let mut idle = 0u32;
         loop {
+            let hidden = api::window().document().map(|d| d.hidden()).unwrap_or(false);
+            if hidden && !first && idle < 15 {
+                idle += 1;
+                gloo_timers::future::TimeoutFuture::new(2000).await;
+                continue;
+            }
+            idle = 0;
             if let Ok(s) = api::get::<HubState>(&format!("/api/hub/state?after={seen}")).await {
                 if !first {
                     for m in &s.messages {
