@@ -422,6 +422,11 @@ pub fn file_name(scheme: &str, sdk: &str, version: &str, plan: Option<&str>) -> 
 /// them, and plan_extras writes what Xcode 27.2 writes for them (the Main Thread Checker is not loaded here)
 const PLAN_EXTRA_OPTIONS: [&str; 7] =
     ["codeCoverage", "testExecutionOrdering", "testRepetitionMode", "maximumTestRepetitions", "uiTestingScreenshotsLifetime", "userAttachmentLifetime", "mainThreadCheckerEnabled"];
+/// test-plan options sweetpad refuses too ("unsupported test-plan option '...'; supply an .xctestrun with the required
+/// testing policy") for which Xcode 27.2 writes nothing: its .xctestrun is the same with or without them. The plan goes
+/// to sweetpad without them, and the build warns that they are not applied: storeKitConfigurationFileReference (StoreKit
+/// Testing in Xcode's .storekit file), which x86Sim does not support yet
+const PLAN_UNAPPLIED_OPTIONS: [&str; 1] = ["storeKitConfigurationFileReference"];
 /// a plan target's Swift Testing tag options (sweetpad: "unsupported test-plan target option") -> the .xctestrun's
 const PLAN_TARGET_TAGS: [(&str, &str); 2] = [("selectedTags", "OnlyTestingTags"), ("skippedTags", "SkipTestingTags")];
 
@@ -471,6 +476,11 @@ impl Plan {
         self.options.is_some() && (self.all().any(|o| PLAN_EXTRA_OPTIONS.iter().any(|k| o.contains_key(*k))) || self.tags.values().any(|t| !t.is_empty()))
     }
 
+    /// the options of PLAN_UNAPPLIED_OPTIONS the plan, or one of its configurations, sets
+    pub fn unapplied(&self) -> Vec<&'static str> {
+        PLAN_UNAPPLIED_OPTIONS.into_iter().filter(|k| self.all().any(|o| o.contains_key(*k))).collect()
+    }
+
     /// (on, target names or None: every product) of the plan's code coverage: true / false, or {"targets": [...]};
     /// a plan that does not say collects it (Xcode 27.2); None without a plan or with codeCoverage false
     pub fn coverage(&self) -> Option<Option<Vec<String>>> {
@@ -500,7 +510,13 @@ pub struct PlanForSweetpad {
 
 impl PlanForSweetpad {
     pub fn new(x: &Ctx) -> Result<PlanForSweetpad> {
-        let Some(path) = x.plan().any_extra().then(|| x.a.plan_path()).flatten() else { return Ok(PlanForSweetpad { path: None }) };
+        let unapplied = x.plan().unapplied();
+        let Some(path) = (x.plan().any_extra() || !unapplied.is_empty()).then(|| x.a.plan_path()).flatten() else { return Ok(PlanForSweetpad { path: None }) };
+        if !unapplied.is_empty() {
+            // (once: the scheme's other plans are built with their own)
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| super::note(&format!("warning: the test plan's {} is not applied here (StoreKit Testing in Xcode is not supported yet): the tests run without it", unapplied.join(", "))));
+        }
         let orig = std::fs::read(&path)?;
         let mut d: J = serde_json::from_slice(&orig)?;
         let strip = |o: Option<&mut J>, keys: &[&str]| {
@@ -508,9 +524,10 @@ impl PlanForSweetpad {
                 keys.iter().for_each(|k| drop(o.remove(*k)));
             }
         };
-        strip(d.get_mut("defaultOptions"), &PLAN_EXTRA_OPTIONS);
+        let refused: Vec<&str> = PLAN_EXTRA_OPTIONS.iter().chain(&PLAN_UNAPPLIED_OPTIONS).copied().collect();
+        strip(d.get_mut("defaultOptions"), &refused);
         for c in d.get_mut("configurations").and_then(J::as_array_mut).into_iter().flatten() {
-            strip(c.get_mut("options"), &PLAN_EXTRA_OPTIONS);
+            strip(c.get_mut("options"), &refused);
         }
         for t in d.get_mut("testTargets").and_then(J::as_array_mut).into_iter().flatten() {
             strip(Some(t), &PLAN_TARGET_TAGS.map(|p| p.0));
@@ -919,5 +936,32 @@ mod tests {
         let r = Rig::new("r7");
         let (out, _) = r.run("watchsimulator", &[], |b| Rig::bundle(&b.join("App.app"), None));
         assert!(out.is_none());
+    }
+
+    /// a test plan with a StoreKit configuration, in its defaults and in a configuration: sweetpad (which refuses the
+    /// option and then writes no .xctestrun) sees the plan without it, the rest of the plan as it was, and the file is
+    /// put back after; plan_extras has nothing to add for it (Xcode 27.2's .xctestrun is the same without it)
+    #[test]
+    fn plan_storekit_left_out_for_sweetpad() {
+        let d = std::env::temp_dir().join(format!("x86sim-xctr-storekit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("App.xcodeproj")).unwrap();
+        let sk = json!({"identifier": "../Products.storekit"});
+        let plan = json!({"configurations": [{"id": "1", "name": "Configuration 1", "options": {}}, {"id": "2", "name": "French", "options": {"language": "fr", "storeKitConfigurationFileReference": sk}}],
+            "defaultOptions": {"storeKitConfigurationFileReference": sk}, "testTargets": [{"target": {"containerPath": "container:App.xcodeproj", "identifier": "T1", "name": "AppTests"}}], "version": 1});
+        let path = d.join("P.xctestplan");
+        let orig = super::super::py_json(&plan, 2);
+        std::fs::write(&path, &orig).unwrap();
+        let x = Ctx::new(super::super::args::parse(&["-project".to_string(), d.join("App.xcodeproj").display().to_string(), "-testPlan".into(), "P".into()]).unwrap());
+        assert!(!x.plan().any_extra());
+        {
+            let _p = PlanForSweetpad::new(&x).unwrap();
+            let seen: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(seen["defaultOptions"].get("storeKitConfigurationFileReference").is_none(), "{seen}");
+            assert_eq!(seen["configurations"][1]["options"], json!({"language": "fr"}));
+            assert_eq!(seen["testTargets"], plan["testTargets"]);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), orig);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
