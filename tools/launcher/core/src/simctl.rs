@@ -161,9 +161,81 @@ pub fn simctl_child_env(env: &mut Map<String, Value>) {
     }
 }
 
-/// Is a process with this pid in Darling's pid namespace alive
-pub fn app_running(pid: i64) -> bool {
-    proc_pids().any(|d| nspid(d).is_some_and(|p| p as i64 == pid))
+/// A guest pid (and often the executable path) is shared by many simulators.
+/// Try the verified launchd's scope first. A miss must still find a process
+/// outside it, e.g. during a boot, but never a different guest's process.
+struct Guest {
+    ns: PathBuf,
+    scope: Option<PathBuf>,
+}
+
+impl Guest {
+    fn of(dev: &Dev) -> Option<Self> {
+        let pid = crate::devlife::launchd_pid(&dev.dir)?;
+        let ns = std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+        let scope = crate::boot::proc::Proc(pid).cgroup().filter(|cg| cg.ends_with(".scope") && cg.contains("/x86sim.slice/x86sim-"))
+            .map(|cg| Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/')).join("cgroup.procs"));
+        Some(Self { ns, scope })
+    }
+
+    fn find<T>(&self, mut check: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        let mut candidate = |pid| {
+            let ns = std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+            (ns == self.ns).then(|| check(pid)).flatten()
+        };
+        if let Some(list) = self.scope.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            if let Some(found) = list.split_whitespace().filter_map(|p| p.parse().ok()).find_map(&mut candidate) {
+                return Some(found);
+            }
+        }
+        proc_pids().find_map(candidate)
+    }
+}
+
+/// A verified Linux process for a single caller. Re-check the start tick so
+/// an exited test runner, a zombie or a reused Linux pid cannot keep a test
+/// alive. The next lookup discovers a relaunched app as before.
+#[derive(Clone, Copy)]
+struct AppProcess {
+    host: u32,
+    start: u64,
+    guest: u32,
+}
+
+impl AppProcess {
+    fn new(host: u32) -> Option<Self> {
+        Some(Self { host, start: crate::pool::proc_start(host)?, guest: nspid(host)? })
+    }
+
+    fn alive(self) -> bool {
+        crate::pool::proc_start(self.host) == Some(self.start)
+    }
+}
+
+#[derive(Default)]
+pub struct AppWatch(std::cell::Cell<Option<AppProcess>>);
+
+impl AppWatch {
+    /// A console follows the exact process it launched.
+    pub fn follows(&self, dev: &Dev, pid: i64) -> bool {
+        if let Some(p) = self.0.get().filter(|p| p.guest as i64 == pid) {
+            return p.alive();
+        }
+        let p = Guest::of(dev).and_then(|g| g.find(|d| AppProcess::new(d).filter(|p| p.guest as i64 == pid)));
+        self.0.set(p);
+        p.is_some()
+    }
+
+    /// XCTest follows a bundle. Only ask the device for its container again
+    /// once the process went away (the bundle may have been relaunched).
+    pub(crate) fn running(&self, dev: &Dev, bid: &str) -> Result<bool> {
+        if self.0.get().is_some_and(AppProcess::alive) {
+            return Ok(true);
+        }
+        let p = app_process(dev, bid, 0.0)?;
+        self.0.set(p);
+        Ok(p.is_some())
+    }
 }
 
 /// "/<ext>.appex/<executable>" of each com.apple.watchkit extension in APP's PlugIns
@@ -182,6 +254,10 @@ fn watchkit_extension_exes(app: &Path) -> Vec<String> {
 /// pid: "xpcproxy_sim UIKitApplication:<bid>[..]", "arm64host <app path>", then the app's own: each counts. An empty
 /// scan is tried twice more 0.25 s apart (an exec in progress); `wait`: keep looking that long.
 pub fn pidof(dev: &Dev, bid: &str, wait: f64) -> Result<Option<u32>> {
+    Ok(app_process(dev, bid, wait)?.map(|p| p.guest))
+}
+
+fn app_process(dev: &Dev, bid: &str, wait: f64) -> Result<Option<AppProcess>> {
     let app = app_info(dev, bid)?;
     let path = linux_path(app["Path"].as_str().unwrap_or(""));
     // the app's executable; a WatchKit app (WKWatchKitApp stub) runs as its com.apple.watchkit extension, as on
@@ -194,16 +270,15 @@ pub fn pidof(dev: &Dev, bid: &str, wait: f64) -> Result<Option<u32>> {
     };
     let end = Instant::now() + Duration::from_secs_f64(wait.max(0.0));
     for tries in 1.. {
-        for d in proc_pids() {
-            let Ok(f) = std::fs::File::open(format!("/proc/{d}/cmdline")) else { continue };
+        let found = Guest::of(dev).and_then(|g| g.find(|d| {
+            let f = std::fs::File::open(format!("/proc/{d}/cmdline")).ok()?;
             let mut b = vec![];
             let _ = f.take(8192).read_to_end(&mut b);
             let argv: Vec<String> = b.splitn(4, |c| *c == 0).take(3).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            if is_app(&argv) {
-                if let Some(p) = nspid(d) {
-                    return Ok(Some(p));
-                }
-            }
+            is_app(&argv).then(|| AppProcess::new(d)).flatten()
+        }));
+        if found.is_some() {
+            return Ok(found);
         }
         if tries >= 3 && Instant::now() >= end {
             break;
@@ -916,6 +991,23 @@ pub fn icloud_sync(dev: &Dev) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_checks_guest_and_host_identity_and_falls_back_when_the_scope_misses() {
+        let pid = std::process::id();
+        let p = AppProcess::new(pid).unwrap();
+        assert!(p.alive());
+        assert!(!AppProcess { start: p.start + 1, ..p }.alive());
+        let ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
+        let guest = Guest { ns, scope: Some("/dev/null".into()) };
+        assert_eq!(guest.find(|d| (d == pid).then_some(d)), Some(pid));
+        let wrong = Guest { ns: "other guest".into(), scope: None };
+        assert!(wrong.find(|d| (d == pid).then_some(d)).is_none());
+        let watch = AppWatch::default();
+        watch.0.set(Some(p));
+        assert!(watch.running(&Dev::new("/no-device"), "example").unwrap());
+    }
+
     use crate::exit::code;
 
     fn tmp(tag: &str) -> PathBuf {
