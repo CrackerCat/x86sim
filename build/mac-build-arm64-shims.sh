@@ -1,9 +1,10 @@
 #!/bin/bash
 # arm64 iOS-simulator builds of the shims loaded into simulator processes (they call
-# the guest's frameworks, so they must be guest code): simshim, SimFramebuffer (simfb), the host side of Apple's SimulatorHID (indigohid),
-# metalhostd (+vkmtl), iosurfaced, mtlprobe, openurl, netconfig, fpsim2host, nisimhost, fseventsd, mmhost, pairsimhost. Output under host/<name>/arm64/ (mksimdevice picks
+# the guest's frameworks, so they must be guest code): simshim, SimFramebuffer (simfb), the host side of SimulatorHID (indigohid),
+# x86Sim's own SimulatorHID (simhid),
+# metalhostd (+vkmtl), iosurfaced, mtlprobe, openurl, simbridge, netconfig, fpsim2host, nisimhost, fseventsd, mmhost, pairsimhost. Output under host/<name>/arm64/ (mksimdevice picks
 # them up).
-# Usage: build/mac-build-arm64-shims.sh [simshim simax simnet simaudio simfb indigohid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc]
+# Usage: build/mac-build-arm64-shims.sh [simshim simax simnet simaudio simfb indigohid simhid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc simbridge]
 # Platforms 1: X86SIM_PLATFORM=tvos|watchos builds the same for the tvOS / watchOS simulator (dyld_sim takes only
 # Mach-Os of its own platform) into host/<name>/arm64-tvos|arm64-watchos (default ios: host/<name>/arm64).
 set -e
@@ -86,6 +87,12 @@ openurl)
 	tar cf - -C "$X/host/openurl" openurl.m devctl.m bridge.m own.m openurl.entitlements | build_exe a64openurl "$X/host/openurl/arm64$SUF/openurl" "$CC \
 		-O1 -g -Wall -Wno-deprecated-declarations \
 		-fobjc-arc -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,openurl.entitlements -o openurl openurl.m" ;;
+simbridge)
+	# x86Sim's stand-in for Apple's CoreSimulatorBridge (X86SIM_BRIDGE=standin: the com.apple.CoreSimulator.bridge job,
+	# answering host_support; docs/protocols/BRIDGE.md). Frameworks by name at run time: one source for every platform.
+	tar cf - -C "$X/host/simbridge" simbridge.m apps.m settings.m hswire.h simbridge.entitlements | build_exe a64simbridge "$X/host/simbridge/arm64$SUF/simbridge" "$CC \
+		-O1 -g -Wall -Wno-deprecated-declarations \
+		-fobjc-arc -fobjc-arc-exceptions -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,simbridge.entitlements -o simbridge simbridge.m" ;;
 netconfig)
 	# Speed 26: the host network configuration into com.x86sim.host-configd (mksimdevice skips the job when this build
 	# is missing: the arm64 phone then had no network state and every request failed "offline", -1009)
@@ -116,7 +123,7 @@ mmhost)
 		-O1 -g -Wall -o mmhost mmhost.c" ;;
 simhid)
 	# x86Sim's own SimulatorHID (backboardd's SIMULATOR_HID_SYSTEM_MANAGER when Apple's from Xcode.xip is not set up):
-	# the touchscreens, buttons, keyboard, crown, ... fed by <data>/simhid.sock (docs/protocols/SIMHID.md). Xcode's
+	# a drop-in for Apple's, fed Indigo messages by host/indigohid as Apple's is (docs/protocols/SIMHID.md). Xcode's
 	# WatchSimulator.sdk has no IOKit (private on watchOS): SIMHID_IOKIT_TBD names an IOKit.tbd to link against there
 	# (the iOS simulator SDK's one with its targets changed is enough: the symbols are the same, backboardd loads IOKit)
 	fw=
@@ -126,7 +133,7 @@ simhid)
 			"${SIMHID_IOKIT_TBD:-$SDK_IOS/System/Library/Frameworks/IOKit.framework/IOKit.tbd}" > "$W/fw/IOKit.framework/IOKit.tbd"
 		fw="-F $W/fw"
 	fi
-	tar cf - -C "$X/host/simhid" simhid.m -C "$X/host/indigohid" wheel.h | build a64hid "$X/host/simhid/arm64$SUF/SimulatorHID.framework/SimulatorHID" "$CC \
+	tar cf - -C "$X/host/simhid" simhid.m -C "$X/host/indigohid" hinge.h | build a64hid "$X/host/simhid/arm64$SUF/SimulatorHID.framework/SimulatorHID" "$CC \
 		-O1 -Wall -Wno-unused-parameter -fno-objc-arc -dynamiclib -install_name /System/Library/PrivateFrameworks/SimulatorHID.framework/SimulatorHID \
 		$fw -framework Foundation -framework IOKit -lobjc -o SimulatorHID simhid.m"
 	case ${X86SIM_PLATFORM:-ios} in tvos) bp=AppleTVSimulator ;; watchos) bp=WatchSimulator ;; xros) bp=XRSimulator ;; *) bp=iPhoneSimulator ;; esac
@@ -135,13 +142,14 @@ simhid)
 		"CFBundleSupportedPlatforms": [sys.argv[2]], "CFBundleVersion": "1", "NSPrincipalClass": "SimHIDSystem"},
 		open(sys.argv[1], "wb"))' "$X/host/simhid/arm64$SUF/SimulatorHID.framework/Info.plist" "$bp" ;;
 indigohid)
-	# the host side of Apple's SimulatorHID (job com.x86sim.indigohid, MachServices IndigoHIDRegistrationPort): x86Sim's
-	# input (simhid.sock) as the Indigo messages Xcode's SimulatorKit sends (docs/protocols/SIMHID.md)
+	# the host side of backboardd's SimulatorHID, Apple's or x86Sim's own (job com.x86sim.indigohid, MachServices
+	# IndigoHIDRegistrationPort): x86Sim's input (simhid.sock) as the Indigo messages Xcode's SimulatorKit sends
+	# (docs/protocols/SIMHID.md)
 	tar cf - -C "$X/host/indigohid" indigohid.c indigo.h wheel.h indigohid.entitlements | build_exe a64ind "$X/host/indigohid/arm64$SUF/indigohid" "$CC \
 		-O1 -g -Wall -framework CoreFoundation -Wl,-sectcreate,__TEXT,__entitlements,indigohid.entitlements -o indigohid indigohid.c"
 	# the iPhone Duo's hinge (iOS only): a bundle that runs Apple's SimulatorHID and adds the hinge services
 	if [ "${X86SIM_PLATFORM:-ios}" = ios ]; then
-		tar cf - -C "$X/host/indigohid" hinge.m | build a64hinge "$X/host/indigohid/arm64/X86SimHinge.framework/X86SimHinge" "$CC \
+		tar cf - -C "$X/host/indigohid" hinge.m hinge.h | build a64hinge "$X/host/indigohid/arm64/X86SimHinge.framework/X86SimHinge" "$CC \
 			-O1 -Wall -fno-objc-arc -dynamiclib -framework Foundation -framework IOKit -lobjc -o X86SimHinge hinge.m"
 		python3 -c 'import plistlib, sys; plistlib.dump({"CFBundleExecutable": "X86SimHinge", "CFBundleIdentifier": "com.x86sim.X86SimHinge",
 			"CFBundlePackageType": "FMWK", "NSPrincipalClass": "X86SimHingeHIDSystem", "CFBundleSupportedPlatforms": ["iPhoneSimulator"]},

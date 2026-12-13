@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// exec a program (127 when it can't run, as the shell's exec)
 pub(crate) fn exec(prog: impl AsRef<std::ffi::OsStr>, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<i32> {
@@ -730,37 +730,14 @@ fn link_dead_strip(real: &Path, mut a: Vec<String>, arch: &str) -> Result<i32> {
 }
 
 /// `metal` / `metallib` for Swift Build's Metal compile and link tasks (it runs them by name from the SDK's
-/// Developer/usr/bin; xcrun from the platform's): Apple's own Metal toolchain under Darling, build/linux-metal.sh (sdks/metal-toolchain-<build>,
-/// fetched from Apple by build/metal-toolchain.py; same output as a Mac's)
+/// Developer/usr/bin; xcrun from the platform's): Apple's own Metal toolchain under Darling (`x86sim dev setup metal`
+/// or `build/metal-toolchain.py`; same output as a Mac's)
 pub fn metal(args: Vec<OsString>) -> Result<i32> {
-    metal_tool("metal", args)
+    super::setup::metal::run("metal", &args)
 }
 
 pub fn metallib(args: Vec<OsString>) -> Result<i32> {
-    metal_tool("metallib", args)
-}
-
-fn metal_tool(tool: &str, args: Vec<OsString>) -> Result<i32> {
-    let root = crate::aot::repo_root();
-    let script = root.join("build/linux-metal.sh");
-    if !script.is_file() {
-        bail!("{} is missing: this x86Sim has no Metal shader compiler", script.display());
-    }
-    let has_toolchain = std::fs::read_dir(root.join("sdks")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("metal-toolchain-"));
-    if !has_toolchain {
-        bail!("Metal shaders need Apple's Metal toolchain: {} fetch (downloads it from Apple, no Apple ID)", root.join("build/metal-toolchain.py").display());
-    }
-    // inside Swift Build's user namespace (xcodebuild/helpers.rs) setuid is gone: Darling runs rootless there, in a
-    // prefix of its own (a root-made prefix is not one a rootless container can use), as dev/macos.rs runs macOS tools
-    if super::macos::in_user_namespace() {
-        let prefix = std::env::var_os("X86SIM_METAL_DPREFIX").map(PathBuf::from).unwrap_or_else(|| crate::aot::scratch().join("metal-prefix-rootless"));
-        let rc = Command::new(&script).arg(tool).args(&args).env("DARLING_ROOTLESS", "1").env("X86SIM_METAL_DPREFIX", &prefix).status()?.code().unwrap_or(1);
-        // a rootless container left up holds the user's one rootless darlingserver socket: the next rootless
-        // container (a macOS tool of a script phase, dev/macos.rs) could not start
-        let _ = Command::new(super::macos::darling()).arg("shutdown").env("DARLING_ROOTLESS", "1").env("DPREFIX", &prefix).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        return Ok(rc);
-    }
-    exec(&script, &[vec![OsString::from(tool)], args].concat())
+    super::setup::metal::run("metallib", &args)
 }
 
 pub fn lipo(args: Vec<OsString>) -> Result<i32> {

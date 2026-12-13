@@ -1,7 +1,8 @@
-// x86Sim: the host side of Apple's SimulatorHID. A phone's input runs through Apple's own SimulatorHID.framework, taken
-// from the user's Xcode.xip (core applesim.rs, loaded by backboardd from SIMULATOR_HID_SYSTEM_MANAGER). On a Mac the
-// host's SimulatorKit (Simulator / DeviceHub) holds the device's IndigoHIDRegistrationPort, SimulatorHID registers its
-// receive port there at backboardd's start, and the host sends it "Indigo" Mach messages. This launchd job
+// x86Sim: the host side of backboardd's SimulatorHID. A phone's input runs through a SimulatorHID.framework loaded by
+// backboardd from SIMULATOR_HID_SYSTEM_MANAGER: Apple's own, taken from the user's Xcode.xip (core applesim.rs), else
+// x86Sim's own drop-in for it (host/simhid), which takes the same messages. On a Mac the host's SimulatorKit (Simulator /
+// DeviceHub) holds the device's IndigoHIDRegistrationPort, SimulatorHID registers its receive port there at
+// backboardd's start, and the host sends it "Indigo" Mach messages. This launchd job
 // (com.x86sim.indigohid, MachServices IndigoHIDRegistrationPort, started by SimulatorHID's registration) is that host:
 // it takes x86Sim's input lines from simhid.sock (the launcher, x86sim serve's page, the MCP tools, simtouch.py,
 // simview.py) and sends the messages Xcode's SimulatorKit builds for them (indigo.h, byte for byte, tests/indigo).
@@ -821,7 +822,7 @@ static void handle_line(char* line, Client* cl) {
 		return;
 	}
 	int secs;
-	if (sscanf(line, "kbsettle %d", &secs) == 1 || sscanf(line, "kbidle %d", &secs) == 1) return;   // Apple's keyboard stays attached
+	if (sscanf(line, "kbsettle %d", &secs) == 1 || sscanf(line, "kbidle %d", &secs) == 1) return;   // the keyboard stays attached (either SimulatorHID)
 	if (sscanf(line, "button %15s %15s", a, b) == 2) {
 		if (!press_button(a, !strcmp(b, "down"))) slog("unknown button on this device: %s", a);
 		return;

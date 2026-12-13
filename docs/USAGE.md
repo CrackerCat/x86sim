@@ -220,8 +220,8 @@ x86sim pool down --delete
 - **Hung devices**: a device whose SpringBoard stops answering (its simax reader, asked on SpringBoard's main
   thread, silent for 3 checks in a row over 10 s or more) shows `hung` in `pool status` and `"hung": true` in MCP
   `phones_list`; it is not handed out, and a free one is restarted (an `apps` reset of a hung device restarts it).
-- **Input**: a device counts as booted only once its input answers too (host/indigohid's socket with Apple's
-  SimulatorHID registered, or x86Sim's own SimulatorHID's socket without Xcode's parts; `x86sim wait home` waits for it as well). The boot watch restarts a device whose input
+- **Input**: a device counts as booted only once its input answers too (host/indigohid's socket with backboardd's
+  SimulatorHID registered, Apple's or x86Sim's own; `x86sim wait home` waits for it as well). The boot watch restarts a device whose input
   has not come up 60 s after its home screen (`A64_INPUT_WAIT`), once per 10 minutes.
 - **Fast creation**: members are clones of `<pool>-template`, a device of the pool's model booted once and stopped,
   copied with `cp --reflink=auto` (instant and sharing disk on btrfs / XFS) and given their own paths and UDID. A

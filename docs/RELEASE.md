@@ -76,7 +76,7 @@ a release that ran it from omarchy-apple-dev's scripts is brought over by `x86si
 request Xcode makes; each user downloads their own copy), the Metal binary extracted from it (by the boot, core boot/prep.rs),
 AOT images and JIT caches (derived from Apple's code), XCTest's frameworks, the device SDK and the iPhone Duo's 3D model
 (from the user's own Xcode.xip: `x86sim account download-xcode`, `x86sim dev setup sdk --xip`), the Metal toolchain
-(`build/metal-toolchain.py`, only for compiling shaders from source), the OCR models (`~/.cache/x86sim/ocr`). Maps
+(`x86sim dev setup metal`, only for compiling shaders from source), the OCR models (`~/.cache/x86sim/ocr`). Maps
 needs nothing shipped: the boot writes geod's seed manifest and geod downloads Apple's resources.
 
 **On disk after setup** (the AppImage mount is read-only and lives only while the AppImage runs, but phones outlive the

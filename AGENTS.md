@@ -11,7 +11,7 @@
   so in the change, explain why, and find the Linux path before adding a Mac dependency.
 - What is not built here and why (docs/LINUX-BUILD.md has the full audit):
   - Apple's own pieces are downloaded on Linux, never copied from a Mac: runtimes (`x86sim runtime fetch`) and the Metal
-    toolchain (`build/metal-toolchain.py`) without an Apple ID; XCTest's frameworks and the device SDK come from
+    toolchain (`x86sim dev setup metal`) without an Apple ID; XCTest's frameworks and the device SDK come from
     Xcode.xip (a free Apple ID), unpacked on Linux by `x86sim dev setup sdk --xip`. Apple publishes no XCTest without one.
   - The FoundationModels relay (`X86SIM_FM_RELAY`, off by default) is a runtime service, not a build: Apple's on-device
     model runs only on a Mac with Apple Intelligence, so the relay forwards the guest's requests there.

@@ -221,7 +221,7 @@ linux/mtlvk/target/release/mtlvk selftest-compute         # stage 4 handlers: th
 linux/mtlvk/target/release/mtlvk --list-gpus              # the Vulkan devices and their ids
 # translator survey: which functions of metallibs compile (function constants get zero values)
 linux/mtlvk/target/release/survey <profile.json> <lib.metallib>...
-# shaders, on Linux: Apple's Metal toolchain under Darling (build/metal-toolchain.py fetch, build/linux-metal.sh),
+# shaders, on Linux: Apple's Metal toolchain under Darling (x86sim dev setup metal, build/linux-metal.sh),
 # target air64-apple-ios26.5-simulator: tests/metal/shaders/build.sh writes probe_metallib.h / probe_source.h,
 # which mtlprobe embeds
 # Darling side + probe (arm64 builds, on Linux with sdks/)

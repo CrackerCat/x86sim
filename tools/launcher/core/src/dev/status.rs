@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Piece {
-    /// swift, xtool, packages, sdk, tools, sysroot, device, cocoapods, rust, swiftbuild, carthage, xcodegen, tuist,
-    /// lldb, xcresulttool
+    /// swift, xtool, packages, sdk, tools, sysroot, device, cocoapods, rust, swiftbuild, metal, carthage, xcodegen,
+    /// tuist, lldb, xcresulttool
     pub id: &'static str,
     pub title: &'static str,
     /// ok, missing, stale (installed, but not the pinned version), warn (optional / partly there)
@@ -233,6 +233,7 @@ pub fn status() -> Status {
     v.push(setup::pods::piece());
     v.push(setup::rust::piece());
     v.push(setup::swiftbuild::piece());
+    v.push(setup::metal::piece());
     v.extend(setup::gen::pieces());
 
     // the Swift toolchain's lldb for `x86sim debug` (optional: /usr/bin/lldb is the fallback)
