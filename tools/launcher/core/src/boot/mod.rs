@@ -896,8 +896,14 @@ impl Boot {
         // mksimdevice seeds Apple's SampleContent into <device>/data/Media, while assetsd and Photos read
         // /var/mobile/Media inside Darling: linked when missing, empty, or a link (an older prefix's library is kept)
         std::fs::create_dir_all(dev.join("data/Media"))?;
+        // /var/mobile itself is read-only (#264): Apple's simulator has none (a Mac has no /var/mobile) and a device's
+        // sandbox refuses an app's file there, so a game's integrity check that could create /var/mobile/<file> took
+        // the phone for a jailbroken one. Its folders stay writable: Media, and the Library the daemons keep data in
+        // (CallDirectory, Spotlight, Accessibility, ...), made here as no daemon can once the folder is read-only.
+        // Plain files in it can only be an app's, left by an earlier boot: they go. (A userns container's processes
+        // are root in their namespace, which the mode does not stop.)
         pre += &format!(
-            r#"mkdir -p /var/mobile; if [ -L /var/mobile/Media ]; then rm -f /var/mobile/Media; elif [ -d /var/mobile/Media ] && [ -z "$(ls -A /var/mobile/Media 2>/dev/null)" ]; then rmdir /var/mobile/Media; fi; [ -e /var/mobile/Media ] || ln -s "{DV}{}/data/Media" /var/mobile/Media; "#,
+            r#"mkdir -p /var/mobile/Library; chmod u+w /var/mobile; for f in /var/mobile/* /var/mobile/.[!.]*; do [ -f "$f" ] && [ ! -L "$f" ] && rm -f "$f"; done; if [ -L /var/mobile/Media ]; then rm -f /var/mobile/Media; elif [ -d /var/mobile/Media ] && [ -z "$(ls -A /var/mobile/Media 2>/dev/null)" ]; then rmdir /var/mobile/Media; fi; [ -e /var/mobile/Media ] || ln -s "{DV}{}/data/Media" /var/mobile/Media; chmod a-w /var/mobile; "#,
             dev.display()
         );
         if self.cfg.var("X86SIM_MDNS") != "0" {
