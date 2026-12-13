@@ -186,6 +186,16 @@ Notes per toolchain:
   Those wrappers and the `swift` in Swift Build's universal platform exist only inside the namespace (tmp overlays,
   from a dir of that build's own), so nothing outside it changes. Without bwrap the build runs as before, and those
   phases fail as they would.
+- **Metal shaders** (core `dev/setup/metal.rs`). A project's `.metal` files compile with Apple's own Metal compiler
+  and `metallib` linker, the ones Xcode downloads as its Metal toolchain: `x86sim dev setup metal [BUILD]` fetches
+  them from Apple's public MobileAsset catalogue (no Apple ID; about 840 MB, unpacked to about 380 MB in
+  `~/.local/share/omarchy-apple-dev/metal/metal-<build>`, default the build matching Xcode 27.2's SDK). An interrupted
+  download resumes on the next run (the part waits in `metal/downloads/`). Swift Build runs them by name, `metal` and
+  `metallib` from the SDK's Developer dir, which run them under Darling (`x86sim tool metal|metallib`): the
+  `default.metallib` in the app is what Xcode makes from the same sources with the same toolchain build. The
+  compiles of one build share one Darling container and run in parallel; Darling sees the host's files at
+  `/Volumes/SystemRoot`, with paths given through symlinks resolved first. Without it, a build with `.metal` files
+  stops at the first one and names this command; `x86sim dev status` shows it as **Metal toolchain**.
 - **Updating x86Sim.** Those files name the x86sim that wrote them; an install made before the toolchain moved into
   x86Sim (or from another checkout) has them pointing elsewhere: `x86sim dev status` shows **Tool files** to update,
   and `x86sim dev setup repair` (the Develop page's Update) rewrites them all and re-registers the SDK. It downloads
