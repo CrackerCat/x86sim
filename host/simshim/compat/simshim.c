@@ -818,11 +818,17 @@ static id shim_rpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* 
 	return r;
 }
 static void (*shim_rpsa_orig)(id, SEL, id, void (^)(id, id));
+// (simshim.c is C: a block does not retain the id it captures. The descriptor is retained here until the handler
+// runs, or an app that released it after the call made the failure line read a freed object)
 static void shim_rpsa(id self, SEL sel, id desc, void (^h)(id, id))
 {
+	if (desc)
+		CFRetain((CFTypeRef) desc);
 	shim_rpsa_orig(self, sel, desc, ^(id st, id err) {
 		if (!st)
 			shim_mtlerr_say("render", desc, true, err);
+		if (desc)
+			CFRelease((CFTypeRef) desc);
 		if (h)
 			h(st, err);
 	});
@@ -830,9 +836,13 @@ static void shim_rpsa(id self, SEL sel, id desc, void (^h)(id, id))
 static void (*shim_rpsoa_orig)(id, SEL, id, unsigned long, void (^)(id, id, id));
 static void shim_rpsoa(id self, SEL sel, id desc, unsigned long opt, void (^h)(id, id, id))
 {
+	if (desc)
+		CFRetain((CFTypeRef) desc);
 	shim_rpsoa_orig(self, sel, desc, opt, ^(id st, id refl, id err) {
 		if (!st)
 			shim_mtlerr_say("render", desc, true, err);
+		if (desc)
+			CFRelease((CFTypeRef) desc);
 		if (h)
 			h(st, refl, err);
 	});
