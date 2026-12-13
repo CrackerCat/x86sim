@@ -901,9 +901,13 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     sim.put("SIMFB_RING", ring.clone());
     // libarm64jit's debug stub and profiler requests: the host's run dir, where the tools look
     sim.put("X86SIM_A64_DEBUG_DIR", env.val("X86SIM_A64_DEBUG_DIR").map(String::from).unwrap_or_else(|| crate::rundir::run_dir().display().to_string()));
-    // launchd jobs only see Bootstrap.Child: the JIT's flags and its scratch dir go through it
+    // launchd jobs only see Bootstrap.Child: the JIT's flags and its scratch dir go through it, and libsimshim's Metal
+    // switches (X86SIM_METAL_RETARGET / _FBFETCH / _ERRLOG: MTLCompilerService is an XPC service, it sees no other)
     for (k, v) in &env.0 {
-        if (k.starts_with("X86SIM_A64_") && k != "X86SIM_A64_EXE" && k != "X86SIM_A64_LOG") || ["SIMFB_HZ", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR"].contains(&k.as_str()) {
+        if (k.starts_with("X86SIM_A64_") && k != "X86SIM_A64_EXE" && k != "X86SIM_A64_LOG")
+            || k.starts_with("X86SIM_METAL_")
+            || ["SIMFB_HZ", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR"].contains(&k.as_str())
+        {
             sim.put(k, v.clone());
         }
     }

@@ -692,14 +692,20 @@ static id shim_mtllib_init(id self, SEL sel, void* container, id device)
 		fprintf(stderr, "simshim: Metal library %p built for a device (target %#x): override triple %s\n", (void*) self, target, triple);
 	return self;
 }
+// The Metal hooks go in once their class is there: from dyld's add-image callback, or after a dlopen (shim_metal_dlopen).
+// Installed at most once (a second method_setImplementation would make the hook call itself): the flag is taken
+// atomically, as a dlopen on another thread can race the callback.
+static bool shim_mtllib_on, shim_mtllib_done;
 static void shim_mtllib_added(const struct mach_header* mh, intptr_t slide)
 {
 	(void) mh; (void) slide;
-	if (shim_mtllib_init_orig)
+	if (__atomic_load_n(&shim_mtllib_done, __ATOMIC_ACQUIRE))
 		return;
 	Class c = objc_getClass("_MTLLibrary");
 	Method m = c ? class_getInstanceMethod(c, sel_registerName("initWithLibraryContainer:device:")) : NULL;
 	if (!m || !class_getInstanceMethod(c, sel_registerName("setOverrideTriple:")))
+		return;
+	if (__atomic_exchange_n(&shim_mtllib_done, true, __ATOMIC_ACQ_REL))
 		return;
 	shim_mtllib_init_orig = (void*) method_setImplementation(m, (IMP) shim_mtllib_init);
 }
@@ -709,6 +715,7 @@ __attribute__((constructor)) static void shim_mtllib_setup(void)
 	if (e && strcmp(e, "0") == 0)
 		return;
 	shim_mtllib_log = e && strcmp(e, "log") == 0;
+	shim_mtllib_on = true;
 	_dyld_register_func_for_add_image(shim_mtllib_added);
 }
 
@@ -856,14 +863,13 @@ static id shim_cpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* 
 		shim_mtlerr_say("compute", desc, false, err ? *err : e);
 	return r;
 }
+static bool shim_mtlerr_on, shim_mtlerr_done;
 static void shim_mtlerr_added(const struct mach_header* mh, intptr_t slide)
 {
 	(void) mh; (void) slide;
-	static bool done;
-	Class d = done ? Nil : objc_getClass("MTLSimDevice");
-	if (!d)
+	Class d = __atomic_load_n(&shim_mtlerr_done, __ATOMIC_ACQUIRE) ? Nil : objc_getClass("MTLSimDevice");
+	if (!d || __atomic_exchange_n(&shim_mtlerr_done, true, __ATOMIC_ACQ_REL))
 		return;
-	done = true;
 	struct { const char* sel; IMP mine; void** orig; } h[] = {
 		{"newRenderPipelineStateWithDescriptor:error:", (IMP) shim_rps, (void**) &shim_rps_orig},
 		{"newRenderPipelineStateWithDescriptor:options:reflection:error:", (IMP) shim_rpso, (void**) &shim_rpso_orig},
@@ -882,8 +888,27 @@ __attribute__((constructor)) static void shim_mtlerr_setup(void)
 	const char* e = getenv("X86SIM_METAL_ERRLOG");
 	if (e && strcmp(e, "0") == 0)
 		return;
+	shim_mtlerr_on = true;
 	_dyld_register_func_for_add_image(shim_mtlerr_added);
 }
+
+// dyld calls the add-image callbacks of a dlopen before the image's classes are registered: Metal loads its
+// simulator driver (MTLSimDriver, MTLSimDevice) with dlopen when the first device is made, so a process that loaded
+// nothing after it never got the pipeline hook (and one that dlopens Metal itself, the library hook). After the real
+// dlopen returns its classes are there: the hooks not in yet are tried again.
+#define SHIM_DYLD_INTERPOSE(_replacement, _replacee) \
+	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
+	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
+static void* shim_metal_dlopen(const char* path, int mode)
+{
+	void* h = dlopen(path, mode);
+	if (h && shim_mtllib_on && !__atomic_load_n(&shim_mtllib_done, __ATOMIC_ACQUIRE))
+		shim_mtllib_added(NULL, 0);
+	if (h && shim_mtlerr_on && !__atomic_load_n(&shim_mtlerr_done, __ATOMIC_ACQUIRE))
+		shim_mtlerr_added(NULL, 0);
+	return h;
+}
+SHIM_DYLD_INTERPOSE(shim_metal_dlopen, dlopen)
 
 // Platforms 2 debug (X86SIM_XR_INLOG=1): what RealitySimulation's digitizer input sees
 extern int64_t IOHIDEventGetIntegerValue(void*, uint32_t) __attribute__((weak_import));
