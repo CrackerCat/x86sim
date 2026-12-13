@@ -221,4 +221,76 @@ mod tests {
         assert!(o.status.success() && String::from_utf8_lossy(&o.stdout) == "ok\n", "{o:?}");
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    /// React Native's codegen phase copies with `/bin/cp -R -X` (BSD cp's "no extended attributes"), which GNU cp
+    /// refuses. After `pod install`, linux.rb drops the -X from the react-native package the Podfile loaded. Needs a ruby
+    #[test]
+    fn react_native_codegen_copies_with_gnu_cp() {
+        let Some(ruby) = Some(pod_home().join("ruby/bin/ruby")).filter(|r| r.is_file()).or_else(|| crate::dev::which("ruby")) else {
+            return eprintln!("skipped: no ruby");
+        };
+        let d = crate::aot::scratch().join(format!("rn-codegen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let rn = d.join("node_modules/react-native/scripts");
+        let script = rn.join("react_native_pods_utils/script_phases.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(rn.join("react_native_pods.rb"), "").unwrap();
+        // as React Native 0.81's moveOutputs
+        std::fs::write(&script, "#!/bin/bash\nmkdir -p \"$2\"\n/bin/cp -R -X \"$1/.\" \"$2\" || exit 1\n").unwrap();
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("out/spec.h"), "x").unwrap();
+        let run = || Command::new("bash").arg(&script).arg(d.join("out")).arg(d.join("copy")).output().unwrap();
+        assert!(!run().status.success());
+        let fix = || {
+            let st = Command::new(&ruby)
+                .arg(format!("-r{}", assets().join("cocoapods/linux.rb").display()))
+                .args(["-e", "require ARGV[0]; OADCocoaPodsLinux.fix_react_native"])
+                .arg(rn.join("react_native_pods.rb"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            std::fs::read_to_string(&script).unwrap()
+        };
+        let t = fix();
+        assert!(t.contains("\n/bin/cp -R \"$1/.\" \"$2\" || exit 1\n"), "{t}");
+        assert_eq!(fix(), t);
+        let o = run();
+        assert!(o.status.success() && d.join("copy/spec.h").is_file(), "{o:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// react-native-screens 4.16 to 4.23 has `static constexpr auto X = @17;`, which only Apple's clang takes (constant
+    /// number literals). After `pod install`, linux.rb makes them `static NSNumber *const` in development pods under
+    /// node_modules, and leaves a project's own local pods alone. Needs a ruby
+    #[test]
+    fn constexpr_literals_in_node_modules_pods() {
+        let Some(ruby) = Some(pod_home().join("ruby/bin/ruby")).filter(|r| r.is_file()).or_else(|| crate::dev::which("ruby")) else {
+            return eprintln!("skipped: no ruby");
+        };
+        let d = crate::aot::scratch().join(format!("constexpr-literals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = "static constexpr auto DEFAULT_TITLE_FONT_SIZE = @17;\nstatic constexpr auto LARGE = @34;\nstatic constexpr int N = 3;\n";
+        let (rns, own) = (d.join("node_modules/react-native-screens/ios/RNSScreenStackHeaderConfig.mm"), d.join("mine/Mine.mm"));
+        for f in [&rns, &own] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, src).unwrap();
+        }
+        std::fs::create_dir_all(d.join("ios")).unwrap();
+        std::fs::write(d.join("ios/Podfile.lock"), "EXTERNAL SOURCES:\n  RNScreens:\n    :path: \"../node_modules/react-native-screens\"\n  Mine:\n    :path: \"../mine\"\n").unwrap();
+        let fix = || {
+            let st = Command::new(&ruby)
+                .arg(format!("-r{}", assets().join("cocoapods/linux.rb").display()))
+                .args(["-e", "OADCocoaPodsLinux.fix_constexpr_literals(ARGV[0])"])
+                .arg(d.join("ios"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            std::fs::read_to_string(&rns).unwrap()
+        };
+        let t = fix();
+        assert_eq!(t, "static NSNumber *const DEFAULT_TITLE_FONT_SIZE = @17;\nstatic NSNumber *const LARGE = @34;\nstatic constexpr int N = 3;\n");
+        assert_eq!(fix(), t);
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), src);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
