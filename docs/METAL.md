@@ -472,6 +472,14 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
 
 ## Next and known gaps
 
+- Device builds' shaders (simshim, docs/WORKAROUNDS.md): a device-built metallib is retargeted to the simulator
+  triple, and MTLCompiler lets fragment functions read colour attachments. Duolingo's Rive views draw with both.
+  Not yet faithful: reads of a colour attachment in a fragment shader (framebuffer fetch) are input-attachment reads
+  without ordering. Metal guarantees that a fragment reads what the previous fragment at the same pixel wrote
+  (submission order, as Apple GPUs do in tile memory); Vulkan needs fragment shader interlock
+  (`VK_EXT_fragment_shader_interlock`, pixel-ordered) or `VK_EXT_rasterization_order_attachment_access` for that.
+  Renderers that accumulate coverage in the colour attachments of one draw (Rive's raster-ordering mode) show speckled
+  fills until the translator orders those reads.
 - Not implemented: tessellation, tile and mesh pipelines (featureProfile 10001 has no tile shaders),
   `setVertexBuffer:...attributeStride:` (stride ignored), render pipeline reflection (nil).
 - Partly: heaps hand out ordinary buffers and textures (their sizes are bookkeeping; `useHeap` is only logged);
