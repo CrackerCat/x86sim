@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 
 /// The app's lock file: (its directory, the package manager it is of). An app in a workspace (a monorepo) has none of
 /// its own: the workspace's is in its root, and the packages are often all in the root's node_modules too. So the
-/// nearest one from the app's directory up, among the directories that are packages
+/// nearest one from the app's directory up: the app's own, or a workspace root's (a package.json with "workspaces", or
+/// pnpm-workspace.yaml). Any other package.json above is not the app's: a stray ~/package.json with its lock file and
+/// node_modules (an `npm install` run in the home directory) must not stand in for the app's install
 fn lock(d: &Path) -> Option<(&Path, &'static str)> {
-    d.ancestors().filter(|a| *a == d || a.join("package.json").is_file()).find_map(|a| {
+    d.ancestors().filter(|a| *a == d || workspace_root(a)).find_map(|a| {
         let has = |f: &str| a.join(f).exists();
         let pm = if has("yarn.lock") {
             "yarn"
@@ -27,6 +29,12 @@ fn lock(d: &Path) -> Option<(&Path, &'static str)> {
         };
         Some((a, pm))
     })
+}
+
+/// A JavaScript workspace's root (npm, yarn and bun: "workspaces" in package.json; pnpm: pnpm-workspace.yaml)
+fn workspace_root(a: &Path) -> bool {
+    a.join("pnpm-workspace.yaml").is_file()
+        || std::fs::read(a.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|j| j.get("workspaces").is_some())
 }
 
 /// The JavaScript package manager the app uses (its lock file, or its workspace's)
@@ -324,6 +332,14 @@ mod tests {
         std::fs::create_dir_all(root.join("node_modules/react-native")).unwrap();
         std::fs::write(root.join("node_modules/react-native/package.json"), r#"{"version": "0.88.2"}"#).unwrap();
         assert_eq!(super::rn_version(&app), Some((0, 88)));
+        // a lock file above in a package that is no workspace root (a stray ~/package.json) is not the app's
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        assert_eq!(super::lock(&app), None);
+        assert_eq!(super::package_manager(&app), "npm");
+        // pnpm's workspace root
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages: ['packages/*']\n").unwrap();
+        assert_eq!(super::lock(&app), Some((root.as_path(), "bun")));
+        std::fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
         // a lock file in a directory above that is no package is not the app's
         std::fs::remove_file(root.join("package.json")).unwrap();
         assert_ne!(super::package_manager(&app), "bun");
