@@ -202,7 +202,14 @@ impl Build {
             .unwrap_or_else(|| "27.0".into());
         let toolchain = path::join(&bundle, "Developer/Toolchains/XcodeDefault.xctoolchain");
         let tc = super::shims::toolchain().to_string_lossy().into_owned();
-        let ar = [Path::new(&tc).join("llvm-ar")].into_iter().find(|p| p.is_file()).or_else(|| super::shims::on_path("llvm-ar")).map_or("ar".into(), |p| p.to_string_lossy().into_owned());
+        // llvm-ar (GNU ar has no --format=darwin): the Swift toolchain's, else that of the Swift `x86sim dev setup swift`
+        // installs (the `swift` first on PATH may be one without it, a distribution's), else any on PATH
+        let ar = [Path::new(&tc).join("llvm-ar"), super::dev_home().join("swift/usr/bin/llvm-ar")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .or_else(|| super::shims::on_path("llvm-ar"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut shims: Vec<String> = super::shims::path_dirs().iter().map(|d| d.to_string_lossy().into_owned()).collect();
         shims.push(path::join(&platform_dir, "Developer/usr/bin"));
         let mut b = Build {

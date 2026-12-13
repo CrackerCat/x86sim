@@ -263,6 +263,9 @@ fn run_step(f: StepFile) -> Result<i32> {
             }
         }
         Step::Archive { ar, objs, out } => {
+            if ar.is_empty() || ar == "ar" {
+                bail!("no llvm-ar for {out}: the Swift toolchain has none and none is on PATH (`x86sim dev setup swift` installs a Swift that has it)");
+            }
             mkdirs(path::dirname(&out))?;
             let _ = std::fs::remove_file(&out);
             let rsp = format!("{out}.rsp");

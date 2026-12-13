@@ -290,6 +290,11 @@ impl Build {
             f.push("-fapplication-extension".into());
         }
         f.push("-fobjc-link-runtime".into());
+        // absolute Objective-C method lists. LLD 23 crashes making relative ones (its default from iOS 14 on) when an
+        // input object has more than one method list and no MH_SUBSECTIONS_VIA_SYMBOLS, as some prebuilt frameworks do
+        // (Google's MLKitFaceDetection): llvm/llvm-project#249535. Apple's runtime reads both; the lists only take a
+        // little more room. Before OTHER_LDFLAGS, so -Wl,-objc_relative_method_lists there still turns them back on
+        f.extend(["-Xlinker".into(), "-no_objc_relative_method_lists".into()]);
         // compiler-rt's builtins (__isPlatformVersionAtLeast for @available): Apple's clang links them by itself
         let rt = format!("libclang_rt.{}{}.a", self.os, if self.env.is_empty() { "" } else { "sim" });
         let clang = Path::new(&self.toolchain).join("usr/lib/clang");
