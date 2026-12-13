@@ -73,6 +73,10 @@ fn swift_flavor() -> (&'static str, &'static str) {
         if ver.starts_with("22.") {
             return ("ubuntu2204", "ubuntu22.04");
         }
+        // (the 24.04 build links libxml2.so.2, which Ubuntu 26.04 no longer has: swift-build did not start there)
+        if ver.starts_with("26.") {
+            return ("ubuntu2604", "ubuntu26.04");
+        }
         return ("ubuntu2404", "ubuntu24.04");
     }
     // Fedora, RHEL and everything else (Arch: with the narrow-curses aliases, curses.rs)
