@@ -720,7 +720,9 @@ impl Jetsam {
             // (a mark older than the process is a reused pid's)
             let mark = |m: &Marks| m.get(&dpid).filter(|m| m.0 + 1.0 >= p.start).cloned();
             let (sm, jm, idle) = (mark(&susp), mark(&js), self.cpu_idle(key, now, p.cpu));
-            if !self.cfg.parked.iter().any(|k| p.exe.rsplit('/').next().unwrap_or("").contains(k.as_str())) {
+            // arm64host matches park entries anywhere in the executable path.
+            // A bundle such as Spotlight.app is absent from the basename.
+            if !self.cfg.parked.iter().any(|k| p.exe.contains(k.as_str())) {
                 rows.push(Row { dpid, lpid: p.lpid, exe: p.exe, start: p.start, key, sm, jm, idle });
             }
         }
@@ -1060,6 +1062,30 @@ mod tests {
         assert_eq!(name_of("/Volumes/SystemRoot/x/Foo.app/Foo"), "Foo");
         assert_eq!(name_of("/usr/libexec/trustd/"), "trustd");
         assert_eq!(host_path("/Volumes/SystemRoot/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn parked_bundle_is_not_reaped_or_treated_as_a_background_app() {
+        let cfg = Config { parked: vec!["Spotlight.app".into(), "WidgetRenderer".into()], knobs: KNOBS.into_iter().collect(), ..Default::default() };
+        let mut j = Jetsam::new(cfg.clone(), 0.0);
+        let mut world = Simulated {
+            cfg,
+            s: Sweep {
+                now: 1000.0,
+                procs: vec![
+                    (1, 101, "/Applications/Spotlight.app/Spotlight".into(), 1.0, 0.0),
+                    (2, 102, "/Applications/Other.app/WidgetRenderer".into(), 1.0, 0.0),
+                    (3, 103, "/Applications/Other.app/Spotlight".into(), 1.0, 0.0),
+                ],
+                susp: Some(vec![(1, 5.0), (2, 5.0), (3, 5.0)]), jetsam: Some(vec![]),
+                front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+            },
+            killed: vec![],
+        };
+        // Same basename in an unrelated bundle still goes through the normal policy.
+        assert_eq!(j.sweep(&mut world, false, false), [103]);
+        assert!(!j.runner.contains_key(&world.s.procs[0].2));
+        assert!(!j.runner.contains_key(&world.s.procs[1].2));
     }
 
     #[test]
