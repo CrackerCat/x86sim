@@ -89,8 +89,16 @@ Where ours differs from Apple's, on purpose:
 - An event for a target Apple's has no service for (or a removed built-in touchscreen's) raises an
   NSInternalInconsistencyException in Apple's, which ends backboardd ("Encountered HID event with unexpected target");
   ours logs it and drops the event. `host/indigohid`'s touch settle keeps that from happening with either.
-- A type 1 or 2 payload with an unknown value makes a vendor event of that many bytes from +0x14 in Apple's (read past
-  the payload for big values); ours takes at most the payload's 0x8c.
+- Malformed messages (only the host reaches the port, but backboardd must outlive them): Apple's reads lengths taken
+  from a message past its payload (a type 1 or 2 payload with an unknown value: that many bytes from +0x14; a look and
+  pinch hand's data length) and takes any parent index (a payload naming itself never returns from
+  IOHIDEventAppendEvent; one naming a later payload is appended to a freed event). Ours reads every payload from a
+  zeroed copy of 0xa0 bytes, clamps every length to it, and takes only an earlier payload's event as a parent (else the
+  top); a complex message is dropped. A remove operation takes the host's service away with every target it has
+  (Apple's keeps the built-in touchscreen's 0x32 on the removed service), and leaves the fixed services (keyboard,
+  buttons, gamepad, ...) alone. The dynamic services file is read value by value: a bad entry is left out (an
+  exception there would end backboardd at each restart). `tests/simhid` sends such messages to ours (`test_malformed_*`)
+  and checks that input still works after each.
 - The Siri Remote's motion service asks `com.apple.iphonesimulator.upstream` (CoreSimulator's, on a Mac) for the
   properties it does not have and forwards what is set; there is no upstream here, so both answer nothing and set
   nothing.

@@ -8,6 +8,10 @@ creates, then cases.c's (every button code, the service operations, the fields a
 Apple's answers are in apple-<platform>.txt, recorded from Apple's SimulatorHID of Xcode 27.2 (CoreSimulator 1174.21);
 the tvOS, watchOS and visionOS frameworks run in the iOS runtime with their Mach-O platform set to iOS simulator (a
 scratch copy), the same for ours. compare.py says what may differ (Apple's asserts end backboardd; ours logs).
+test_malformed_*: ours alone, with cases.c's malformed messages (parents naming themselves or later payloads, a hand
+data length past the payload, short payloads, removes of the built-in touchscreen and of fixed services) and a damaged
+dynamic services file, freed memory scribbled over (MallocScribble): it must take every message and input must still
+work after each.
 
     python3 tests/simhid/test_simhid.py                 ours vs the recorded answers (host/simhid/arm64*/ built)
     python3 tests/simhid/test_simhid.py --refresh       record Apple's again (needs its parts: x86sim dev setup sdk --xip)
@@ -87,6 +91,7 @@ class Rig:
             # a run killed from outside (Darling's container of the run before going away as this one starts): again
             if r.returncode >= 0 or attempt:
                 break
+        self.stderr = r.stderr
         if r.returncode or "== end" not in r.stdout:
             raise RuntimeError("simhidcmp %s: exit %d\n%s" % (fw, r.returncode, r.stderr[-3000:]))
         return r.stdout
@@ -147,8 +152,11 @@ class OwnMatchesApple(unittest.TestCase):
             for k in ("bad_self_parent", "bad_forward_parent", "bad_parent_out_of_range"):
                 self.assertTrue(any(l.startswith("event d/4@x86Sim-main-display") for l in c[k]), (k, c[k]))
             self.assertEqual([l for l in c["touch_after_remove"] if l.startswith(("event", "client"))], [])
+            # and it reached no service: 0x32 went with the removed touchscreen (which is freed by then)
+            self.assertNotIn("event for the disconnected", self.rig.stderr)
             self.assertTrue(any(l.startswith("event d/4@x86Sim-main-display") for l in c["touch_after_recreate"]))
-        self.assertTrue(any(l.startswith("event ff00/71") for l in c["bad_hand_length"]), c["bad_hand_length"])
+        want = "event ff00/10" if plat == "tvos" else "event ff00/71"   # tvOS: type 1 is the remote's motion
+        self.assertTrue(any(l.startswith(want) for l in c["bad_hand_length"]), c["bad_hand_length"])
 
     def test_malformed_ios(self): self.malformed("ios")
     def test_malformed_tvos(self): self.malformed("tvos")
