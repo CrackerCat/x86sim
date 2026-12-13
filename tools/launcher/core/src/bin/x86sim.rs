@@ -17,7 +17,7 @@ use clap::Parser;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 use x86sim_core::{aot, config, devlife, exit, instance};
-use x86sim_parts::{account, aot as aot_cmd, dev, devapp, pool, serve};
+use x86sim_parts::{account, aot as aot_cmd, dev, devapp, pool, serve, update};
 
 const HELP: &str = include_str!("x86sim_parts/help.txt");
 
@@ -204,6 +204,7 @@ fn run(c: &str, a: Vec<String>, picked: bool, ring_given: bool) -> Result<Done> 
             println!("x86Sim {}{darling}", x86sim_core::setup::version());
             Ok(Done::Code(0))
         }
+        "update" => ctl(update::main, a),
         "wait" => ctl(ctl::framecheck::main, vec!["wait".into(), a.first().cloned().unwrap_or("home".into()), a.get(1).cloned().unwrap_or("300".into())]),
         "device" => ctl(ctl::device::main, a),
         "runtime" => ctl(ctl::runtime::main, a),
@@ -464,7 +465,7 @@ mod tests {
 
     #[test]
     fn apprun_routing() {
-        for cmd in ["pool", "check", "test", "device", "runtime", "snapshot", "launch", "ui", "lock", "ctl", "tool", "view", "bogus-cmd", "--help", "-h", "--phone", "-p"] {
+        for cmd in ["pool", "check", "update", "test", "device", "runtime", "snapshot", "launch", "ui", "lock", "ctl", "tool", "view", "bogus-cmd", "--help", "-h", "--phone", "-p"] {
             assert!(!opens_in_hub(cmd), "{cmd} should route to CLI");
         }
         for page in ["devices", "versions", "ios", "pretranslate", "pre-translate", "settings", "setup", "develop", "add", "home"] {

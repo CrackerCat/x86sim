@@ -320,6 +320,9 @@ Tools
                        the pre-translated (AOT) image, feature toggles, sim control
   ctl TOOL [ARGS]      the device-driving tools the boot and scripts run (`x86sim ctl help`)
   version | --version  this x86Sim's version (and its Darling build)
+  update [--check] [--channel stable|pre|auto] [--json]
+                       update the AppImage and list phones to restart; auto follows this version's channel
+                       --check only reports (exit 3 if newer, 0 otherwise); exit 1 on failure, 4 without the AppImage
 
 Build
   build [target]       make [target] in the repo root (mtlvk, darling, ...; see `make help`)

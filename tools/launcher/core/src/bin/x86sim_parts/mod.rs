@@ -6,3 +6,4 @@ pub mod dev;
 pub mod devapp;
 pub mod pool;
 pub mod serve;
+pub mod update;
