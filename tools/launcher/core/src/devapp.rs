@@ -272,9 +272,9 @@ fn is_macho(head: &[u8]) -> bool {
     Fat::parse(head).is_some() || matches!(crate::macho::le32(head, 0), Some(MH_MAGIC_64 | MH_MAGIC))
 }
 
-/// Reads a Mach-O file: the arm64 image (from a fat file: its arm64 slice), dropped slices, and an error for a file
-/// without one.
-fn arm64_image(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>, bool)> {
+/// Select the arm64 bytes in the caller's buffer. Both inspection and conversion
+/// can work on that range without a second copy of every executable and framework.
+fn arm64_range(bytes: &[u8]) -> Result<(std::ops::Range<usize>, Vec<String>, bool)> {
     rd32be(bytes, 0)?; // shorter than a magic: the read's error
     if let Some(fat) = Fat::parse(bytes) {
         let n = rd32be(bytes, 4)? as usize;
@@ -282,9 +282,10 @@ fn arm64_image(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>, bool)> {
         let pick = slices.iter().find(|a| a.cputype == CPU_TYPE_ARM64 && a.cpusubtype & 0xff != 2);
         let names: Vec<String> = slices.iter().map(|a| cpu_name(a.cputype, a.cpusubtype)).collect();
         let Some(&crate::macho::FatArch { offset: o, size: s, .. }) = pick else { bail!("no arm64 slice (has {})", names.join(", ")) };
-        let slice = usize::try_from(o).ok().zip(usize::try_from(s).ok()).and_then(|(o, s)| bytes.get(o..o.checked_add(s)?)).ok_or_else(|| anyhow::anyhow!("truncated fat slice"))?;
+        let start = usize::try_from(o).context("truncated fat slice")?;
+        let end = usize::try_from(s).ok().and_then(|n| start.checked_add(n)).filter(|&end| end <= bytes.len()).context("truncated fat slice")?;
         let dropped = names.into_iter().filter(|n| n != "arm64").collect();
-        return Ok((slice.to_vec(), dropped, true));
+        return Ok((start..end, dropped, true));
     }
     anyhow::ensure!(bytes.len() >= 12, "truncated Mach-O header");
     if rd32(bytes, 0)? == 0xfeed_face {
@@ -294,7 +295,7 @@ fn arm64_image(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>, bool)> {
     if cpu != CPU_TYPE_ARM64 || sub & 0xff == 2 {
         bail!("built for {}: only arm64 runs", cpu_name(cpu, sub));
     }
-    Ok((bytes.to_vec(), vec![], false))
+    Ok((0..bytes.len(), vec![], false))
 }
 
 /// Regular files below `root` (symlinks are not followed), sorted
@@ -653,14 +654,14 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     for f in &files {
         let rel = f.strip_prefix(&src).unwrap_or(f).to_string_lossy().into_owned();
         let bytes = std::fs::read(f)?;
-        let (img, dropped, _) = match arm64_image(&bytes) {
+        let (range, dropped, _) = match arm64_range(&bytes) {
             Ok(x) => x,
             Err(e) => {
                 problems.push(format!("{rel}: {e}"));
                 continue;
             }
         };
-        let s = scan_thin(&img).with_context(|| rel.clone())?;
+        let s = scan_thin(&bytes[range]).with_context(|| rel.clone())?;
         bins.push(Binary {
             path: rel,
             platform: s.platform,
@@ -712,12 +713,13 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     let mut scoped: Vec<(String, PathBuf)> = vec![];
     for b in bins.iter_mut() {
         let p = dst.join(&b.path);
-        let bytes = std::fs::read(&p)?;
-        let (mut img, _, thinned) = arm64_image(&bytes)?;
-        let ents = scan_thin(&img)?.entitlements;
-        let changed = retag_thin(&mut img).with_context(|| b.path.clone())?;
+        let mut bytes = std::fs::read(&p)?;
+        let (range, _, thinned) = arm64_range(&bytes)?;
+        let img = &mut bytes[range];
+        let ents = scan_thin(img)?.entitlements;
+        let changed = retag_thin(img).with_context(|| b.path.clone())?;
         if changed || thinned {
-            std::fs::write(&p, &img)?;
+            std::fs::write(&p, img)?;
             b.changed = true;
         }
         if let Some(e) = ents {
@@ -942,6 +944,16 @@ mod tests {
     }
 
     #[test]
+    fn thin_uses_the_entire_file_buffer() {
+        let thin = macho(&[cmd(&[LC_BUILD_VERSION, 24, 7, 0, 0, 0])], 8192);
+        let (range, dropped, thinned) = arm64_range(&thin).unwrap();
+        assert_eq!(range, 0..thin.len());
+        assert!(dropped.is_empty());
+        assert!(!thinned);
+        assert_eq!(scan_thin(&thin[range]).unwrap().platform, 7);
+    }
+
+    #[test]
     fn fat_keeps_arm64() {
         let thin = macho(&[cmd(&[LC_BUILD_VERSION, 24, 2, 0, 0, 0])], 0);
         let mut fat = vec![];
@@ -951,14 +963,18 @@ mod tests {
         fat.resize(64, 0);
         fat.extend(&thin); // "armv7" slice (content irrelevant)
         fat.extend(&thin);
-        let (img, dropped, thinned) = arm64_image(&fat).unwrap();
+        let (range, dropped, thinned) = arm64_range(&fat).unwrap();
         assert!(thinned);
         assert_eq!(dropped, vec!["armv7".to_string()]);
-        assert_eq!(img, thin);
+        assert_eq!(range, 64 + thin.len()..fat.len());
+        assert_eq!(&fat[range.clone()], thin.as_slice());
+        assert!(retag_thin(&mut fat[range.clone()]).unwrap());
+        assert_eq!(scan_thin(&fat[range]).unwrap().platform, 7);
+        assert_eq!(&fat[64..64 + thin.len()], thin.as_slice());
         // arm64e alone is refused
         let mut e = thin.clone();
         wr32(&mut e, 8, 2).unwrap();
-        assert!(arm64_image(&e).is_err());
+        assert!(arm64_range(&e).is_err());
     }
 
     #[test]
@@ -1010,9 +1026,9 @@ mod tests {
         let mut b = macho(&[], 0);
         wr32(&mut b, 20, u32::MAX).unwrap();
         assert!(scan_thin(&b).is_err());
-        // arm64_image: 4 bytes of a thin magic, a fat slice whose offset + size wraps, a huge fat count
-        assert!(arm64_image(&MH_MAGIC_64.to_le_bytes()).is_err());
-        assert!(arm64_image(&[]).is_err());
+        // arm64_range: 4 bytes of a thin magic, a fat slice whose offset + size wraps, a huge fat count
+        assert!(arm64_range(&MH_MAGIC_64.to_le_bytes()).is_err());
+        assert!(arm64_range(&[]).is_err());
         let mut fat = vec![];
         for v in [FAT_MAGIC_64, 1, CPU_TYPE_ARM64, 0] {
             fat.extend(v.to_be_bytes());
@@ -1020,12 +1036,12 @@ mod tests {
         fat.extend(u64::MAX.to_be_bytes());
         fat.extend(16u64.to_be_bytes());
         fat.extend(0u64.to_be_bytes());
-        assert!(arm64_image(&fat).is_err());
+        assert!(arm64_range(&fat).is_err());
         let mut fat = vec![];
         for v in [FAT_MAGIC, u32::MAX] {
             fat.extend(v.to_be_bytes());
         }
-        assert!(arm64_image(&fat).is_err());
+        assert!(arm64_range(&fat).is_err());
         // a signature with a huge count and a blob length below its header
         let mut sig = vec![];
         for v in [0xfade_0cc0u32, 0, u32::MAX, 5, 20, 0xfade_7171, 2] {
@@ -1050,7 +1066,7 @@ mod tests {
         for n in 0..base.len() {
             let _ = scan_thin(&base[..n]);
             let _ = retag_thin(&mut base[..n].to_vec());
-            let _ = arm64_image(&base[..n]);
+            let _ = arm64_range(&base[..n]);
         }
         let mut x: u32 = 0x1234_5678;
         for _ in 0..20000 {
