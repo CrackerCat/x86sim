@@ -291,15 +291,25 @@ fn xml_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// The run as JUnit XML (CI tools' reports): a testsuite per target and class, failures with their file:line
+/// The run as JUnit XML (CI tools' reports): a testsuite per target and class, failures with their file:line. A run of
+/// more than one test plan configuration (each target once per configuration, as Xcode runs them) names each suite's
+/// configuration, "<Target>.<Class> (<configuration>)", and gives it as the suite's "configuration" property
 pub fn junit(s: &Summary) -> String {
     let c = &s.counts;
     let mut o =
         format!("<?xml version='1.0' encoding='utf-8'?>\n<testsuites name=\"x86sim test\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.3}\">\n", c.total, c.failed, c.skipped, s.duration);
+    // (when the result bundle's test URLs carry ?config=: the targets ran in more than one configuration)
+    let multi = s.targets.iter().map(|t| &t.configuration).collect::<std::collections::HashSet<_>>().len() > 1;
+    // a suite's name and its properties
+    let suite = |r: &Target, name: String| match r.configuration.as_deref().filter(|_| multi) {
+        Some(cfg) => (format!("{name} ({cfg})"), format!("    <properties>\n      <property name=\"configuration\" value=\"{}\" />\n    </properties>\n", xml_attr(cfg))),
+        None => (name, String::new()),
+    };
     for r in &s.targets {
         if let (Some(err), true) = (&r.error, r.tests.is_empty()) {
-            o += &format!("  <testsuite name=\"{}\" tests=\"1\" failures=\"0\" errors=\"1\" skipped=\"0\" time=\"{:.3}\">\n    <testcase classname=\"{}\" name=\"(setup)\" time=\"0\">\n      <error message=\"{}\">{}</error>\n    </testcase>\n  </testsuite>\n",
-                xml_attr(&r.name), r.duration, xml_attr(&r.name), xml_attr(err), xml_text(err));
+            let (name, props) = suite(r, r.name.clone());
+            o += &format!("  <testsuite name=\"{}\" tests=\"1\" failures=\"0\" errors=\"1\" skipped=\"0\" time=\"{:.3}\">\n{props}    <testcase classname=\"{}\" name=\"(setup)\" time=\"0\">\n      <error message=\"{}\">{}</error>\n    </testcase>\n  </testsuite>\n",
+                xml_attr(&name), r.duration, xml_attr(&r.name), xml_attr(err), xml_text(err));
             continue;
         }
         let mut by_class: indexmap::IndexMap<&str, Vec<&Test>> = indexmap::IndexMap::new();
@@ -308,10 +318,10 @@ pub fn junit(s: &Summary) -> String {
         }
         for (cls, ts) in by_class {
             let n = |k: &str| ts.iter().filter(|t| t.result == k).count();
+            let (name, props) = suite(r, format!("{}.{}", r.name, super::short_class(cls)));
             o += &format!(
-                "  <testsuite name=\"{}.{}\" tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"{}\" time=\"{:.3}\">\n",
-                xml_attr(&r.name),
-                xml_attr(super::short_class(cls)),
+                "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"{}\" time=\"{:.3}\">\n{props}",
+                xml_attr(&name),
                 ts.len(),
                 n("failed"),
                 n("skipped"),
@@ -393,5 +403,25 @@ mod tests {
         let j = junit(&s);
         assert!(j.contains("failures=\"0\"") && !j.contains("<failure"));
         assert!(j.contains("Expected failure (known bug): /p/D.swift:45: XCTAssertEqual failed"));
+    }
+
+    /// a test plan's two configurations run the same class twice: each suite says which configuration it is (as the
+    /// result bundle's ?config= URLs); with one configuration the names stay as they were
+    #[test]
+    fn junit_plan_configurations() {
+        let passed = || Test { result: "passed".into(), ..Test::new("AppTests.ParserTests", "testA") };
+        let target = |cfg: &str| Target { name: "AppTests".into(), configuration: Some(cfg.into()), tests: vec![passed()], ..Default::default() };
+        let j = junit(&Summary { targets: vec![target("Configuration 1"), target("Smoke & Fast")], ..Default::default() });
+        assert!(j.contains("<testsuite name=\"AppTests.ParserTests (Configuration 1)\" tests=\"1\""), "{j}");
+        assert!(j.contains("<testsuite name=\"AppTests.ParserTests (Smoke &amp; Fast)\" tests=\"1\""), "{j}");
+        assert!(j.contains("time=\"0.000\">\n    <properties>\n      <property name=\"configuration\" value=\"Smoke &amp; Fast\" />\n    </properties>\n    <testcase classname=\"AppTests.ParserTests\" name=\"testA\""), "{j}");
+        // a target that never started, once per configuration: the two "(setup)" suites too
+        let broken = |cfg: &str| Target { name: "AppTests".into(), configuration: Some(cfg.into()), error: Some("install failed".into()), ..Default::default() };
+        let j = junit(&Summary { targets: vec![broken("Configuration 1"), broken("Smoke")], ..Default::default() });
+        assert!(j.contains("<testsuite name=\"AppTests (Configuration 1)\"") && j.contains("<testsuite name=\"AppTests (Smoke)\""), "{j}");
+        assert!(j.contains("<testcase classname=\"AppTests\" name=\"(setup)\""), "{j}");
+        // one configuration (or a plain .xctestrun): unchanged
+        let j = junit(&Summary { targets: vec![target("Configuration 1")], ..Default::default() });
+        assert!(j.contains("<testsuite name=\"AppTests.ParserTests\" tests=\"1\"") && !j.contains("<properties>"), "{j}");
     }
 }
