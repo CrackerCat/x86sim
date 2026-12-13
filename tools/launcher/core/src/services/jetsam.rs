@@ -36,6 +36,8 @@ const SCENE_SETTLE: f64 = 20.0;
 /// ~200 s after launch on a slow host right after its boot)
 const LAUNCH_MAX: f64 = 900.0;
 const NS_KEEP: f64 = 60.0;
+/// #308: a sweep of every process on the host at least this often; the ones between read the container's cgroup
+const FULL_EVERY: f64 = 30.0;
 const VIEW: &str = "/Volumes/SystemRoot";
 
 /// daemons every app launch / the home screen talks to
@@ -271,6 +273,32 @@ fn proc_pids() -> Vec<String> {
     std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|p| p.parse::<u32>().is_ok()).collect()
 }
 
+/// #308: a phone's cgroup (its systemd scope, `.../x86sim.slice/x86sim-N.scope`, from the cgroup v2 line of
+/// /proc/<pid>/cgroup), or None for any other cgroup (no scope: X86SIM_IO_MAX=0, no systemd user manager)
+fn phone_cgroup(cgroup_text: &str) -> Option<PathBuf> {
+    let rel = cgroup_text.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/');
+    let last = rel.rsplit('/').next()?;
+    (last.starts_with("x86sim-") && last.ends_with(".scope") && !last.starts_with("x86sim-mtlvk")).then(|| Path::new("/sys/fs/cgroup").join(rel))
+}
+
+/// The pids in a cgroup and the cgroups under it (None: unreadable, e.g. the scope is gone)
+fn cgroup_pids(dir: &Path) -> Option<Vec<String>> {
+    let mut out: Vec<String> = std::fs::read_to_string(dir.join("cgroup.procs")).ok()?.lines().map(str::trim).filter(|l| l.parse::<u32>().is_ok()).map(String::from).collect();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.extend(cgroup_pids(&e.path()).unwrap_or_default());
+        }
+    }
+    Some(out)
+}
+
+/// Whether the cgroup's list holds every container process a full /proc sweep found (one that ended since is no
+/// counter-example)
+fn cgroup_covers(listed: &[String], seen: &[String]) -> bool {
+    let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
+    seen.iter().all(|p| listed.contains(p.as_str()) || !Path::new(&format!("/proc/{p}")).exists())
+}
+
 /// The phone: /proc, the container's marks, openurl's answers, SIGKILL
 pub struct Live {
     cfg: Config,
@@ -279,6 +307,12 @@ pub struct Live {
     start: f64,
     ns: Option<String>,
     ns_t: f64,
+    /// #308: the container's cgroup, once a full /proc sweep found every container process in it: the sweeps between
+    /// full ones (FULL_EVERY) read its few dozen pids, not every process on the host
+    cg: Option<PathBuf>,
+    /// the container's darlingserver (container_ns_scan), whose cgroup that is
+    server: Option<String>,
+    full_t: f64,
 }
 
 impl Live {
@@ -286,7 +320,7 @@ impl Live {
         let up: f64 = std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
         // SAFETY: sysconf has no preconditions
         let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-        Live { cfg, boot: now() - up, clk, start, ns: None, ns_t: 0.0 }
+        Live { cfg, boot: now() - up, clk, start, ns: None, ns_t: 0.0, cg: None, server: None, full_t: 0.0 }
     }
 
     /// The pid namespace of this prefix's container (most of its darlingserver's children are in it: several phones'
@@ -310,7 +344,7 @@ impl Live {
         }
     }
 
-    fn container_ns_scan(&self) -> Option<String> {
+    fn container_ns_scan(&mut self) -> Option<String> {
         let prefix = realpath(&self.cfg.prefix);
         let mut servers: Vec<String> = Vec::new();
         let mut kids: HashMap<String, Vec<String>> = HashMap::new();
@@ -325,14 +359,47 @@ impl Live {
                 }
             }
         }
-        let mut count: IndexMap<String, usize> = IndexMap::new();
-        for k in servers.iter().flat_map(|s| kids.get(s).into_iter().flatten()) {
-            if let Ok(ns) = std::fs::read_link(format!("/proc/{k}/ns/pid")) {
-                *count.entry(ns.to_string_lossy().into_owned()).or_default() += 1;
+        // per namespace: how many of a server's children are in it, and the server
+        let mut count: IndexMap<String, (usize, String)> = IndexMap::new();
+        for s in &servers {
+            for k in kids.get(s).into_iter().flatten() {
+                if let Ok(ns) = std::fs::read_link(format!("/proc/{k}/ns/pid")) {
+                    count.entry(ns.to_string_lossy().into_owned()).or_insert((0, s.clone())).0 += 1;
+                }
             }
         }
         // the first of the largest (max_by_key keeps the last)
-        count.into_iter().rev().max_by_key(|c| c.1).map(|c| c.0)
+        let best = count.into_iter().rev().max_by_key(|c| c.1 .0);
+        self.server = best.as_ref().map(|c| c.1 .1.clone());
+        best.map(|c| c.0)
+    }
+
+    /// The pids to look at this sweep: the container's cgroup's, or every process on the host in a full sweep (the
+    /// first minute, every FULL_EVERY s, no cgroup known, or it could not be read)
+    fn sweep_pids(&mut self, t: f64) -> (Vec<String>, bool) {
+        if let Some(cg) = self.cg.as_deref().filter(|_| t - self.full_t < FULL_EVERY && t - self.start >= NS_KEEP) {
+            if let Some(p) = cgroup_pids(cg).filter(|p| !p.is_empty()) {
+                return (p, false);
+            }
+            self.cg = None;
+        }
+        self.full_t = t;
+        (proc_pids(), true)
+    }
+
+    /// After a full sweep: the darlingserver's cgroup is used from now on only if it is a phone's scope holding every
+    /// container process the sweep found (a process that escaped it, e.g. outside join_scope's first 90 s, would
+    /// otherwise go unseen); one that is not drops it until the next full sweep finds it whole again.
+    fn check_cgroup(&mut self, seen: &[String]) {
+        let cg = self.server.as_ref().and_then(|s| std::fs::read_to_string(format!("/proc/{s}/cgroup")).ok()).and_then(|t| phone_cgroup(&t));
+        let was = self.cg.is_some();
+        self.cg = cg.filter(|cg| cgroup_pids(cg).is_some_and(|listed| cgroup_covers(&listed, seen)));
+        if was != self.cg.is_some() {
+            match &self.cg {
+                Some(cg) => info!("sweeps read the container's cgroup {}", cg.display()),
+                None => info!("sweeps read all of /proc (the container's processes are not all in one phone scope)"),
+            }
+        }
     }
 }
 
@@ -344,10 +411,15 @@ impl World for Live {
     fn procs(&mut self) -> Procs {
         let mut out: IndexMap<i64, Proc> = IndexMap::new();
         let want = self.container_ns();
-        for p in proc_pids() {
+        let (pids, full) = self.sweep_pids(now());
+        let mut seen: Vec<String> = Vec::new();
+        for p in pids {
             if let Some(w) = &want {
                 if !std::fs::read_link(format!("/proc/{p}/ns/pid")).is_ok_and(|ns| ns.to_string_lossy() == w.as_str()) {
                     continue;
+                }
+                if full {
+                    seen.push(p.clone());
                 }
             }
             let Ok(status) = std::fs::read_to_string(format!("/proc/{p}/status")) else { continue };
@@ -366,6 +438,13 @@ impl World for Live {
             let n = |s: &str| s.parse::<i64>().ok();
             let (Some(t0), Some(ut), Some(stt), Some(dpid), Some(lpid)) = (n(st[19]), n(st[11]), n(st[12]), n(ns[ns.len() - 1]), n(&p)) else { continue };
             out.insert(dpid, Proc { lpid, exe, start: self.boot + t0 as f64 / self.clk, cpu: (ut + stt) as f64 / self.clk });
+        }
+        if full {
+            if want.is_some() {
+                self.check_cgroup(&seen);
+            } else {
+                self.cg = None;
+            }
         }
         out.into_iter().collect()
     }
@@ -981,5 +1060,35 @@ mod tests {
         assert_eq!(name_of("/Volumes/SystemRoot/x/Foo.app/Foo"), "Foo");
         assert_eq!(name_of("/usr/libexec/trustd/"), "trustd");
         assert_eq!(host_path("/Volumes/SystemRoot/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn phone_cgroup_and_its_pids() {
+        let scope = "/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-42024.scope";
+        assert_eq!(phone_cgroup(&format!("0::{scope}\n")), Some(PathBuf::from(format!("/sys/fs/cgroup{scope}"))));
+        // not a phone: a login session, the GPU helper's own scope, the slice itself, cgroup v1
+        assert_eq!(phone_cgroup("0::/user.slice/user-1000.slice/session-2.scope\n"), None);
+        assert_eq!(phone_cgroup("0::/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-mtlvk-1-2.scope\n"), None);
+        assert_eq!(phone_cgroup("0::/user.slice/user-1000.slice/user@1000.service/x86sim.slice\n"), None);
+        assert_eq!(phone_cgroup("1:name=systemd:/user.slice/x86sim-42.scope\n"), None);
+        assert_eq!(phone_cgroup("0::/\n"), None);
+
+        // a scope and a cgroup under it, as read from the files
+        let d = std::env::temp_dir().join(format!("x86sim-jetsam-cg-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("cgroup.procs"), "10\n11\n").unwrap();
+        std::fs::write(d.join("sub/cgroup.procs"), "12\n").unwrap();
+        let mut p = cgroup_pids(&d).unwrap();
+        p.sort();
+        assert_eq!(p, ["10", "11", "12"]);
+        assert!(cgroup_pids(&d.join("gone")).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+
+        // every container process the full sweep saw must be listed; one that has ended since does not count
+        let listed = vec!["10".to_string(), "11".to_string()];
+        assert!(cgroup_covers(&listed, &["10".into(), "11".into()]));
+        let me = std::process::id().to_string();
+        assert!(!cgroup_covers(&listed, &["10".into(), me]));
+        assert!(cgroup_covers(&listed, &["10".into(), "4294967294".into()]));
     }
 }
