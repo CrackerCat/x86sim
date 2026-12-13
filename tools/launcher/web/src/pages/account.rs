@@ -109,7 +109,7 @@ pub fn SignIn(a: Acct, post: EventHandler<(&'static str, Value)>, #[props(defaul
     let choice = run["waiting"]["choice"].clone();
     let len = prompt["length"].as_u64().filter(|n| *n > 0).unwrap_or(6);
     let sent = prompt["sent"].as_str().unwrap_or("").to_string();
-    let what = match sent.as_str() { "sms" => format!("Code texted to {}", prompt["sms_to"].as_str().unwrap_or("")), "xtool" => "Code for xtool's signing sign-in (separate from Apple Account)".into(), _ => "Code from your Apple devices".into() };
+    let what = match sent.as_str() { "sms" => format!("Code texted to {}", prompt["sms_to"].as_str().unwrap_or("")), "xtool" => "Second code, for xtool's sign-in".into(), _ => "Code from your Apple devices".into() };
     let phones = prompt["phones"].as_array().cloned().unwrap_or_default();
     let retry = prompt["retry"] == true;
     let a2 = apple_id.clone();
