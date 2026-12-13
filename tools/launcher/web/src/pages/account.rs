@@ -109,7 +109,7 @@ pub fn SignIn(a: Acct, post: EventHandler<(&'static str, Value)>, #[props(defaul
     let choice = run["waiting"]["choice"].clone();
     let len = prompt["length"].as_u64().filter(|n| *n > 0).unwrap_or(6);
     let sent = prompt["sent"].as_str().unwrap_or("").to_string();
-    let what = match sent.as_str() { "sms" => format!("Code texted to {}", prompt["sms_to"].as_str().unwrap_or("")), "xtool" => "Code for xtool's sign-in".into(), _ => "Code from your Apple devices".into() };
+    let what = match sent.as_str() { "sms" => format!("Code texted to {}", prompt["sms_to"].as_str().unwrap_or("")), "xtool" => "Code for xtool's signing sign-in (separate from Apple Account)".into(), _ => "Code from your Apple devices".into() };
     let phones = prompt["phones"].as_array().cloned().unwrap_or_default();
     let retry = prompt["retry"] == true;
     let a2 = apple_id.clone();
@@ -300,13 +300,15 @@ pub fn XcodeDialog(xcode: u64, onclose: EventHandler<()>, onstart: EventHandler<
     let (data, mut post) = use_account();
     use_signed_in_toast(data);
     let mut keep = use_signal(|| true);
+    let mut clicked = use_signal(|| false);
+    let mut want_form = use_signal(|| false);
     // a fresh answer from Apple: is the session still good for downloads
     use_hook(move || post("check", json!({})));
     let v = data.get().unwrap_or_default();
     let a = acct(&v);
     let ready = a.terms_ok && a.signed_in && a.downloads_ok && !a.running;
-    let needs_sign_in = a.terms_ok && a.known && !a.checking && !a.running && (!a.signed_in || !a.downloads_ok);
-    let p = EventHandler::new(move |(w, b): (&'static str, Value)| post(w, b));
+    let needs_sign_in = a.terms_ok && a.known && !a.checking && !a.running && (!a.signed_in || a.expired || (!a.downloads_ok && want_form()));
+    let p = EventHandler::new(move |(w, b): (&'static str, Value)| { if w == "login" || w == "check" { want_form.set(false); } post(w, b) });
     rsx! {
         // not a form itself: the sign-in inside is one. Download is the primary button once it can start (before
         // that the step's own button is: I agree, Sign in)
@@ -317,11 +319,36 @@ pub fn XcodeDialog(xcode: u64, onclose: EventHandler<()>, onstart: EventHandler<
             },
             div { class: "flex flex-col gap-3",
                 SrOnly { text: announce(&a.run), live: true }
+                if let Some(e) = a.error.clone() { ErrorLine { text: e } }
                 if a.terms_ok && (!a.known || (a.checking && !a.running)) { Busy { text: "Checking the Apple Account…" } }
                 else if a.signed_in && a.downloads_ok {
                     Facts {
                         KV { k: "Apple Account", v: a.apple_id.clone() }
                         KV { k: "Downloads", v: "Ready" }
+                    }
+                } else if a.signed_in && !a.running {
+                    Facts {
+                        KV { k: "Apple Account", v: a.apple_id.clone() }
+                        KV { k: "Downloads", v: if a.expired { "Sign in again" } else { "Not ready" } }
+                    }
+                    if !a.expired {
+                        ErrorLine {
+                            text: if a.downloads.is_empty() { "Downloads are not ready".to_string() } else { a.downloads.clone() },
+                            action: rsx! {
+                                div { class: "flex shrink-0 items-center gap-1.5",
+                                    CheckButton { label: "Check", class: "btn outline xs", aria_label: "Check the Apple Account", busy: clicked() || a.checking,
+                                        onclick: move |_| {
+                                            clicked.set(true);
+                                            post("check", json!({}));
+                                            spawn(async move { gloo_timers::future::TimeoutFuture::new(1500).await; clicked.set(false); });
+                                        }
+                                    }
+                                    if !want_form() {
+                                        button { class: "btn outline xs", r#type: "button", onclick: move |_| want_form.set(true), "Sign in again" }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 div { class: "-mx-5 border-y empty:hidden",
