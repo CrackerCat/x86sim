@@ -603,6 +603,176 @@ __attribute__((constructor)) static void shim_ev_init(void)
 	if (getenv("X86SIM_XR_EVLOG")) _dyld_register_func_for_add_image(ev_added);
 }
 
+// x86Sim: Metal libraries built for a device. x86Sim runs App Store builds, which are built for the device: their
+// precompiled metallibs (Rive's in Duolingo, Unity's, an app's default.metallib) hold AIR with a device triple
+// (air64-apple-ios<version>). The simulator runtime's compiler takes only a "-simulator" triple:
+// MTLCompilerObject::readModuleFromBinaryRequest (MTLCompiler.framework) fails every function of such a library with
+// "Target OS is incompatible: library was not compiled for the simulator", so the app's pipelines are never made and
+// what they draw stays empty. On Apple's simulator the app would have been rebuilt for the simulator target, which
+// changes the triple and nothing else in the AIR. The same compiler function first applies the library's override
+// triple (-[_MTLLibrary setOverrideTriple:], MTLLibraryData's overrideTriple), so a library whose metallib header does
+// not say it was built for a simulator gets this platform's simulator triple, the version taken from the header (older
+// metallibs, format 2.4 and before, record no target: the platform's minimum is used). A library the app gave an
+// override triple itself, and libraries already built for a simulator, are left as they are.
+// X86SIM_METAL_RETARGET=0: off. X86SIM_METAL_RETARGET=log: also log every library it looks at.
+#if TARGET_OS_TV
+#define SHIM_AIR_OS "tvos"
+#define SHIM_AIR_MIN "13.0.0"
+#elif TARGET_OS_WATCH
+#define SHIM_AIR_OS "watchos"
+#define SHIM_AIR_MIN "6.0.0"
+#elif TARGET_OS_VISION
+#define SHIM_AIR_OS "xros"
+#define SHIM_AIR_MIN "1.0.0"
+#else
+#define SHIM_AIR_OS "ios"
+#define SHIM_AIR_MIN "13.0.0"
+#endif
+static id (*shim_mtllib_init_orig)(id, SEL, void*, id);
+static int shim_mtllib_log;
+// The metallib header's target OS byte (offset 11): 0 = not recorded, 0x81-0x86 = macOS, iOS, tvOS, watchOS,
+// bridgeOS, Mac Catalyst; 0x87-0x89 = the iOS, tvOS and watchOS simulators. Returns false when the library needs no
+// override (a simulator target, or a header this does not know).
+static bool shim_mtllib_triple(id lib, char* out, size_t n, unsigned* target)
+{
+	*target = 0xff;
+	id data = class_respondsToSelector(object_getClass(lib), sel_registerName("libraryDataContents"))
+		? ((id (*)(id, SEL)) objc_msgSend)(lib, sel_registerName("libraryDataContents")) : nil;
+	if (!data)
+		return false;
+	const uint8_t* h = NULL;
+	size_t len = 0;
+	dispatch_data_t map = NULL;
+	if (class_respondsToSelector(object_getClass(data), sel_registerName("bytes"))) {
+		h = ((const void* (*)(id, SEL)) objc_msgSend)(data, sel_registerName("bytes"));
+		len = ((size_t (*)(id, SEL)) objc_msgSend)(data, sel_registerName("length"));
+	} else {
+		const void* p = NULL;
+		map = dispatch_data_create_map((dispatch_data_t) data, &p, &len);
+		h = p;
+	}
+	bool ok = false;
+	if (h && len >= 16 && memcmp(h, "MTLB", 4) == 0) {
+		unsigned os = h[11], major = h[12] | h[13] << 8, minor = h[14] | h[15] << 8;
+		*target = os;
+		if (os == 0 || (os >= 0x81 && os <= 0x86)) {
+			if (os == 0 || major == 0)
+				snprintf(out, n, "air64-apple-" SHIM_AIR_OS SHIM_AIR_MIN "-simulator");
+			else
+				snprintf(out, n, "air64-apple-" SHIM_AIR_OS "%u.%u.0-simulator", major, minor);
+			ok = true;
+		}
+	}
+	if (map)
+		dispatch_release(map);
+	return ok;
+}
+static id shim_mtllib_init(id self, SEL sel, void* container, id device)
+{
+	self = shim_mtllib_init_orig(self, sel, container, device);
+	if (!self)
+		return self;
+	SEL ot = sel_registerName("overrideTriple");
+	if (((id (*)(id, SEL)) objc_msgSend)(self, ot))
+		return self;  // the app chose one
+	if (class_respondsToSelector(object_getClass(self), sel_registerName("isStub"))
+		&& ((BOOL (*)(id, SEL)) objc_msgSend)(self, sel_registerName("isStub")))
+		return self;
+	char triple[96];
+	unsigned target;
+	if (!shim_mtllib_triple(self, triple, sizeof triple, &target)) {
+		if (shim_mtllib_log)
+			fprintf(stderr, "simshim: Metal library %p: target %#x, left as it is\n", (void*) self, target);
+		return self;
+	}
+	id s = ((id (*)(Class, SEL, const char*)) objc_msgSend)(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), triple);
+	((void (*)(id, SEL, id)) objc_msgSend)(self, sel_registerName("setOverrideTriple:"), s);
+	static int n;
+	if (shim_mtllib_log || n++ < 3)
+		fprintf(stderr, "simshim: Metal library %p built for a device (target %#x): override triple %s\n", (void*) self, target, triple);
+	return self;
+}
+static void shim_mtllib_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	if (shim_mtllib_init_orig)
+		return;
+	Class c = objc_getClass("_MTLLibrary");
+	Method m = c ? class_getInstanceMethod(c, sel_registerName("initWithLibraryContainer:device:")) : NULL;
+	if (!m || !class_getInstanceMethod(c, sel_registerName("setOverrideTriple:")))
+		return;
+	shim_mtllib_init_orig = (void*) method_setImplementation(m, (IMP) shim_mtllib_init);
+}
+__attribute__((constructor)) static void shim_mtllib_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_RETARGET");
+	if (e && strcmp(e, "0") == 0)
+		return;
+	shim_mtllib_log = e && strcmp(e, "log") == 0;
+	_dyld_register_func_for_add_image(shim_mtllib_added);
+}
+
+// x86Sim: colour attachments read in fragment shaders (framebuffer fetch) in device builds. Every iPhone GPU can read
+// the render target, so a device build may do it without asking (Rive's renderer in a device build always does).
+// The simulator runtime's compiler refuses such a function: MTLCompilerObject::runFragmentPasses passes a flag from
+// the request (bit 29 of its header's word 1) to MTLCheckPixelFormatValidPass::checkPixelFormatValid, and without it
+// formatIsValid fails an [[color(n)]] input with "reading from a rendertarget is not supported", so the pipeline is
+// never made. x86Sim's GPU stand-in can read them: metal2vulkan takes the colour attachments' formats from the
+// pipeline and reads them as input attachments (docs/METAL.md, "Render path"). In MTLCompiler that flag's load,
+// ubfx w4, w8, #29, #1 between ldr w8, [x8, #4] and ldr x1, [x1, #0x30] (one place in iOS 27.2's), becomes
+// mov w4, #1: the check of the formats themselves still runs. A compiler without that sequence is left unpatched.
+// X86SIM_METAL_FBFETCH=0: off.
+static void shim_mtlc_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) slide;
+	static bool done;
+	if (done)
+		return;
+	Dl_info info;
+	if (!dladdr(mh, &info) || !info.dli_fname)
+		return;
+	const char* suffix = "/MTLCompiler.framework/MTLCompiler";
+	size_t nl = strlen(info.dli_fname), sl = strlen(suffix);
+	if (nl < sl || strcmp(info.dli_fname + nl - sl, suffix))
+		return;
+	done = true;
+	unsigned long size = 0;
+	uint32_t* text = (uint32_t*) getsectiondata((const struct mach_header_64*) mh, "__TEXT", "__text", &size);
+	uint32_t* hit = NULL;
+	int hits = 0;
+	for (unsigned long i = 0; text && i + 3 <= size / 4; i++)
+		if (text[i] == 0xb9400508u && text[i + 1] == 0x531d7504u && text[i + 2] == 0xf9401821u) {
+			hit = &text[i + 1];
+			hits++;
+		}
+	if (hits != 1) {
+		fprintf(stderr, "simshim: MTLCompiler render-target read flag: %d matches, not patched\n", hits);
+		return;
+	}
+	uintptr_t page = (uintptr_t) hit & ~(uintptr_t) 4095;
+	if (mprotect((void*) page, 4096, PROT_READ | PROT_WRITE) != 0) {
+		fprintf(stderr, "simshim: MTLCompiler render-target read flag: mprotect %d\n", errno);
+		return;
+	}
+	*hit = 0x52800024u;  // mov w4, #1
+	mprotect((void*) page, 4096, PROT_READ | PROT_EXEC);
+	// The runtime's code is translated ahead of time, and the translator finds an AOT block to drop only by its first
+	// instruction: invalidate from up to 4 KB before the patch, so the block holding it (it starts after the last
+	// branch before it) is dropped too, not only blocks that start at the patched instruction.
+	size_t back = (size_t) ((uintptr_t) hit - (uintptr_t) text);
+	if (back > 4096)
+		back = 4096;
+	sys_icache_invalidate((char*) hit - back, back + 4);
+	fprintf(stderr, "simshim: MTLCompiler allows colour attachment reads (framebuffer fetch)\n");
+}
+__attribute__((constructor)) static void shim_mtlc_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_FBFETCH");
+	if (e && strcmp(e, "0") == 0)
+		return;
+	_dyld_register_func_for_add_image(shim_mtlc_added);
+}
+
 // Platforms 2 debug (X86SIM_XR_INLOG=1): what RealitySimulation's digitizer input sees
 extern int64_t IOHIDEventGetIntegerValue(void*, uint32_t) __attribute__((weak_import));
 extern uint64_t IOHIDEventGetSenderID(void*) __attribute__((weak_import));
