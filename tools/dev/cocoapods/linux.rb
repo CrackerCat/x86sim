@@ -63,6 +63,7 @@ module OADCocoaPodsLinux
       project.save if changed
     end
     fix_scripts(dir)
+    fix_react_native
   rescue StandardError => e
     warn "[linux] could not adjust the workspace for Swift Build: #{e.message}"
   end
@@ -78,6 +79,21 @@ module OADCocoaPodsLinux
       fixed = text.gsub('/usr/bin/codesign', 'codesign')
       fixed = fixed.sub(%r{\A#!/bin/sh(?=\s)}, "#!#{bash}") if bash
       File.write(script, fixed) unless fixed == text
+    end
+  end
+
+  # React Native's codegen phase ([CP-User] Generate Specs) copies its output with `/bin/cp -R -X`. -X is BSD cp's
+  # "no extended attributes"; GNU cp refuses it ("invalid option -- 'X'") and copies none with -R anyway, so it goes.
+  # The script is the one in the react-native package this Podfile loaded (node_modules); idempotent
+  def self.fix_react_native(features = $LOADED_FEATURES)
+    features.grep(%r{/scripts/react_native_pods\.rb\z}).uniq.each do |rb|
+      script = File.join(File.dirname(rb), 'react_native_pods_utils', 'script_phases.sh')
+      next unless File.file?(script)
+      text = File.read(script)
+      fixed = text.gsub(%r{(/bin/cp(?:[ \t]+-[A-Za-z]+)*?)[ \t]+-X(?=[ \t])}, '\\1')
+      next if fixed == text
+      File.write(script, fixed)
+      puts "[linux] #{script}: /bin/cp without BSD's -X"
     end
   end
 
