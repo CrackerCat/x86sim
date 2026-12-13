@@ -111,6 +111,8 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "tuist", places: &[], run: super::build::tuist::main },
     Tool { name: "ns", places: &[Place::Shims("nativescript")], run: super::build::shells::ns_main },
     Tool { name: "llvm@swiftbuild", places: &[Place::Shims("swiftbuild")], run: super::shims::llvm_swiftbuild },
+    // xcbuild's linker (clang's -fuse-ld): duplicates from static libraries in a -dead_strip link, as Apple's ld takes them
+    Tool { name: "ld64.lld@xcbuild", places: &[Place::Shims("xcbuild")], run: super::shims::ld64_xcbuild },
     Tool { name: "libtool", places: &[], run: super::build::shells::libtool },
     Tool { name: "ibtool", places: &[Place::SdkPlatforms], run: super::ib::run },
     Tool { name: "momc", places: &[Place::SdkPlatforms], run: super::momc::run },
