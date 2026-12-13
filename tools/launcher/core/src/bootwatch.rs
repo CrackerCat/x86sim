@@ -10,7 +10,7 @@
 //!     message or wakeup, a fresh device's LaunchServices database).
 //!
 //! At home, its input must come up too (health.rs: the input socket answers and its SimulatorHID is there: Apple's
-//! registered with host/indigohid, or x86Sim's own listening) within `A64_INPUT_WAIT` s (default 60); a phone that reached home with input that never came up (about
+//! or x86Sim's own registered with host/indigohid) within `A64_INPUT_WAIT` s (default 60); a phone that reached home with input that never came up (about
 //! one in eight cold pool starts on a loaded 8-core host, reported) is restarted like a stalled one.
 //! A phone whose shell (SpringBoard ...) answers its simax reader is up, whatever the frames say (liveness.rs). The
 //! restart is recorded in `<device>/.stall-restart` (its time and why): within `A64_STALL_COOLDOWN` s (default 600) of

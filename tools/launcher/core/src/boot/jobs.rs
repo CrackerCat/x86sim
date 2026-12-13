@@ -251,7 +251,7 @@ const FULL_UI: &str = "com.apple.chronod";
 // AvailabilityUpdateTask.Boot, which dasd runs (Apple's simulator: ~1 min after boot); without it the model stayed
 // modelNotReady. Without the relay none of these run (they start at boot, ~250 MB together, for a model that would only
 // report modelNotReady, as Apple's simulator without its host service).
-/// Our own jobs, host/<name>/<platform dir>/<name> (`fm`: X86SIM_FM_RELAY's, `hid`: Apple's SimulatorHID is there)
+/// Our own jobs, host/<name>/<platform dir>/<name> (`fm`: X86SIM_FM_RELAY's, `hid`: the phone has a SimulatorHID)
 fn ours(platform: &str, hostdir: &str, fm: bool, hid: bool) -> Vec<String> {
     let h = |n: &str| format!("host/{n}/{hostdir}/{n}");
     let mut v = vec![];
@@ -267,10 +267,10 @@ fn ours(platform: &str, hostdir: &str, fm: bool, hid: bool) -> Vec<String> {
         v.push(format!("com.x86sim.nisimhost={}|mach:com.apple.CoreSimulator.NearbyInteraction", h("nisimhost")));
     }
     v.push(format!("com.x86sim.fseventsd={}|mach:com.apple.FSEvents", h("fseventsd")));
-    // Input with Apple's SimulatorHID (from the user's Xcode.xip, x86sim ctl applesim; mksimdevice points backboardd at
-    // it): it registers at IndigoHIDRegistrationPort, which host/indigohid holds (started by that registration) as a
-    // Mac's SimulatorKit does; it turns <data>/simhid.sock's lines into Apple's Indigo messages (docs/protocols/SIMHID.md).
-    // x86Sim's own SimulatorHID (host/simhid, the fallback) listens on simhid.sock itself: no job then.
+    // Input: backboardd's SimulatorHID (Apple's from the user's Xcode.xip, else x86Sim's own drop-in, host/simhid;
+    // mksimdevice points backboardd at it) registers at IndigoHIDRegistrationPort, which host/indigohid holds (started by
+    // that registration) as a Mac's SimulatorKit does; it turns <data>/simhid.sock's lines into Apple's Indigo messages
+    // (docs/protocols/SIMHID.md). The same job for either SimulatorHID; none without one (X86SIM_HID=0).
     if hid {
         v.push(format!("com.x86sim.indigohid={}|mach:IndigoHIDRegistrationPort|mach:com.x86sim.indigohid.port", h("indigohid")));
     }

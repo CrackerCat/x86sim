@@ -1,8 +1,7 @@
 //! A phone at its home screen that still can't be used: its input never came up, or its backboardd is gone.
 //!
-//! Input: host/indigohid (the job Apple's SimulatorHID starts when it registers at IndigoHIDRegistrationPort), or
-//! x86Sim's own SimulatorHID in backboardd (host/simhid, when Apple's from Xcode.xip is not set up), listens on
-//! <device>/data/simhid.sock and answers `ping` with "pong hid=1" once SimulatorHID is there (docs/protocols/SIMHID.md). A socket that refuses connections, never answers, or answers hid=0 long after the home
+//! Input: host/indigohid (the job backboardd's SimulatorHID, Apple's or x86Sim's own drop-in, starts when it registers
+//! at IndigoHIDRegistrationPort) listens on <device>/data/simhid.sock and answers `ping` with "pong hid=1" once SimulatorHID is there (docs/protocols/SIMHID.md). A socket that refuses connections, never answers, or answers hid=0 long after the home
 //! screen means every touch fails: the boot watch restarts such a phone once, and phones_list / the pool say so.
 //!
 //! backboardd: Apple's launchd_sim starts it again at once when it dies, and SpringBoard with it (Apple's iOS 27.2
@@ -89,7 +88,8 @@ pub fn input(inst: &Instance) -> InputState {
     let st = probe_socket(&inst.sock, Duration::from_secs(2));
     if let InputState::Down(why) = &st {
         let log = inst.dir.join("data/var/log/x86sim-indigohid.log");
-        // no log at all: a phone booted before the input job (simhid inside backboardd), which answers nothing
+        // no log at all: a phone booted before the input job (an older x86Sim's own SimulatorHID, which read the socket
+        // in backboardd and answers nothing)
         if why.contains("did not answer") && (!log.exists() || log_says_registered(&log)) {
             return InputState::Ready;
         }

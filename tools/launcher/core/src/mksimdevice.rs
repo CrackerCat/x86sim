@@ -960,8 +960,8 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     // backboardd's SimulatorHID (applesim::hid, decided at every boot; the boot passes its choice, path and all, as
     // HID_USE; else decided here from X86SIM_HID): Apple's from the user's Xcode.xip when it is set up, with
     // host/indigohid as its host side (the boot's job), and a device with two integrated displays (iPhone Duo) gets
-    // host/indigohid's hinge bundle, which runs Apple's and adds the hinge; else x86Sim's own (host/simhid), which does
-    // all of it itself. X86SIM_HID=0 leaves input out.
+    // host/indigohid's hinge bundle, which runs Apple's and adds the hinge; else x86Sim's own (host/simhid, a drop-in
+    // for Apple's with the same host side; it adds the hinge itself). X86SIM_HID=0 leaves input out.
     let hid = env.get(crate::applesim::HID_USE).and_then(crate::applesim::Hid::parse)
         .unwrap_or_else(|| crate::applesim::hid(platform.key(), env.get("X86SIM_HID").unwrap_or_default()));
     // the record of both choices, for later commands (applesim::recorded: health, ...): in the sim.env file only (below),

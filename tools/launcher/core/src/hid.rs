@@ -1,5 +1,5 @@
-//! Input to a phone: <device>/data/simhid.sock (host/indigohid's, or x86Sim's own SimulatorHID's without Xcode's
-//! parts), one text command per line (touch, touch2, key, button, crown, usage, hinge; Inputs 2: shake, orientation,
+//! Input to a phone: <device>/data/simhid.sock (host/indigohid's, the host side of Apple's SimulatorHID or x86Sim's own
+//! drop-in for it), one text command per line (touch, touch2, key, button, crown, usage, hinge; Inputs 2: shake, orientation,
 //! rotate, biometric, gamepad). Edge touches are marked as Apple's Simulator does (the rule: within 4% of the width of
 //! an edge; top and bottom win in the corners), so the home indicator and Control/Notification Center work.
 use std::io::Write;

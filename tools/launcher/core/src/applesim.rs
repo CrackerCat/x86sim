@@ -66,7 +66,7 @@ pub fn own_bridge(platform: &str) -> Option<PathBuf> {
 pub enum Hid {
     /// Apple's (this SimulatorHID.framework of the user's Xcode.xip), with host/indigohid as its host side
     Apple(PathBuf),
-    /// x86Sim's own (this host/simhid framework): it listens on simhid.sock itself
+    /// x86Sim's own (this host/simhid framework), a drop-in for Apple's: the same host side, host/indigohid
     Own(PathBuf),
     /// no input on this phone: why
     None(String),
@@ -77,7 +77,7 @@ impl Hid {
     pub fn describe(&self) -> String {
         match self {
             Hid::Apple(_) => format!("Apple's SimulatorHID (CoreSimulator {} from Xcode.xip) with host/indigohid", version().unwrap_or_else(|| "?".into())),
-            Hid::Own(_) => "x86Sim's own SimulatorHID (host/simhid)".into(),
+            Hid::Own(_) => "x86Sim's own SimulatorHID (host/simhid) with host/indigohid".into(),
             Hid::None(why) => format!("none: {why}"),
         }
     }
