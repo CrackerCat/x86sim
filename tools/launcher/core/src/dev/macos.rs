@@ -436,7 +436,7 @@ pub fn run(exe: &Path, args: &[OsString]) -> Result<i32> {
     // fails ("Address already in use") and no container starts. Under the lock nothing else uses the prefix: a socket
     // no server answers on goes
     let sock = prefix.join(".darlingserver.sock");
-    if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_err() {
+    if sock.exists() && !server_answers(&sock) {
         std::fs::remove_file(&sock)?;
     }
     // and a container a run left up (one killed before its shutdown) is stopped: a run from another namespace (a
@@ -459,6 +459,12 @@ pub fn run(exe: &Path, args: &[OsString]) -> Result<i32> {
     drop(lock);
     let st = st?;
     Ok(st.code().unwrap_or(128 + std::os::unix::process::ExitStatusExt::signal(&st).unwrap_or(0)))
+}
+
+/// Whether a darlingserver listens on SOCK (a prefix's .darlingserver.sock). Its socket is a datagram one: a stream
+/// connect to it fails (EPROTOTYPE) even with the server up; with none bound to it, a datagram connect is refused
+pub(crate) fn server_answers(sock: &Path) -> bool {
+    std::os::unix::net::UnixDatagram::unbound().and_then(|s| s.connect(sock)).is_ok()
 }
 
 /// Darling's developer dir: its command line tools, and the toolchain whose usr/lib has sourcekitdInProc.framework
