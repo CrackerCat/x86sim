@@ -15,7 +15,8 @@
 //!   - signature: each binary's entitlements are read from its signature (the entitlements slot) before the change and
 //!     put back in an ad-hoc signature (rcodesign, the tool build/linux-bin/codesign wraps). Darling's csops serves the
 //!     signature's entitlements when a binary has no __TEXT,__entitlements section (a device build never has one).
-//!     The provisioning profile is left in the bundle (inert in the simulator).
+//!     The provisioning profile is left in the bundle (inert in the simulator), and .dSYM folders (a hosted test
+//!     bundle's, which Xcode writes into the app) are left out of the signing.
 //!
 //! The input is never changed: an .app is copied (reflink where the file system can) to a work dir, and that copy is
 //! converted. A simulator .app passes through untouched.
@@ -801,9 +802,58 @@ fn rcodesign() -> Result<PathBuf> {
     dirs.into_iter().map(|d| d.join("rcodesign")).find(|p| p.is_file()).ok_or_else(|| anyhow::anyhow!("rcodesign not found (cargo install apple-codesign): needed to re-sign the converted app"))
 }
 
+/// A bundle's .dSYM folders, moved out beside it while rcodesign signs it and put back when this goes (after an error
+/// too). Xcode writes a hosted test bundle's dSYM into its host app (PlugIns/<Tests>.xctest.dSYM: the test bundle's
+/// DWARF_DSYM_FOLDER_PATH is its TARGET_BUILD_DIR) and seals its files as plain resources; rcodesign signs the DWARF
+/// file in it as nested code and fails ("__LINKEDIT isn't final Mach-O segment": __DWARF comes after it), and its
+/// --exclude does not leave it out
+struct DsymsAside {
+    dir: PathBuf,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+impl DsymsAside {
+    fn new(app: &Path) -> Result<DsymsAside> {
+        let name = app.file_name().unwrap_or_default().to_string_lossy();
+        let dir = app.with_file_name(format!(".{name}.dsyms-{}", std::process::id()));
+        let mut aside = DsymsAside { dir, moved: vec![] };
+        let mut dirs = vec![app.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())?.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                if e.path().extension().is_some_and(|x| x == "dSYM") {
+                    let to = aside.dir.join(aside.moved.len().to_string());
+                    std::fs::create_dir_all(&to)?;
+                    let to = to.join(e.file_name());
+                    std::fs::rename(e.path(), &to).with_context(|| format!("moving {} aside while signing", e.path().display()))?;
+                    aside.moved.push((e.path(), to));
+                } else {
+                    dirs.push(e.path());
+                }
+            }
+        }
+        Ok(aside)
+    }
+}
+
+impl Drop for DsymsAside {
+    fn drop(&mut self) {
+        for (at, to) in &self.moved {
+            if let Err(e) = std::fs::rename(to, at) {
+                eprintln!("x86sim: putting {} back: {e}", at.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Ad-hoc signs the bundle (nested bundles too, inside out, as rcodesign does) with each binary's own entitlements:
-/// the main executable's unscoped, the others scoped by their bundle-relative path.
+/// the main executable's unscoped, the others scoped by their bundle-relative path. Its .dSYM folders are left out
+/// (DsymsAside).
 pub(crate) fn sign(app: &Path, ents: &[(String, PathBuf)]) -> Result<()> {
+    let _aside = DsymsAside::new(app)?;
     let main_exe = info_value(app, "CFBundleExecutable").unwrap_or_default();
     let mut cmd = Command::new(rcodesign()?);
     cmd.arg("sign");
@@ -1082,6 +1132,72 @@ mod tests {
         assert!(unpack_tar(&d.join("a.tar"), &d.join("un-hard"), 0, 100).unwrap_err().to_string().contains("bytes"));
         assert!(archive_format(&src.join("Build/B.app/Info.plist")).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A .dSYM's DWARF file as dsymutil lays it out: MH_DSYM, __TEXT with no file data, __LINKEDIT, then __DWARF
+    fn dwarf_file() -> Vec<u8> {
+        let seg = |name: &str, vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64| {
+            let mut c = cmd(&[LC_SEGMENT_64, 72]);
+            c.extend(format!("{name:\0<16}").as_bytes());
+            [vmaddr, vmsize, fileoff, filesize].iter().for_each(|v| c.extend(v.to_le_bytes()));
+            c.extend(cmd(&[7, 5, 0, 0]));
+            c
+        };
+        let uuid = cmd(&[0x1b, 24, 1, 2, 3, 4]);
+        let mut b = macho(&[uuid, cmd(&[LC_BUILD_VERSION, 24, 7, 0x1a0000, 0x1b0000, 0]), seg("__TEXT", 0, 0x4000, 0, 0), seg("__LINKEDIT", 0x4000, 0x1000, 0x1000, 0x100), seg("__DWARF", 0x5000, 0x1000, 0x2000, 0x100)], 0);
+        wr32(&mut b, 12, crate::macho::MH_DSYM).unwrap();
+        b.resize(0x2100, 0);
+        b[0x2000..0x2010].copy_from_slice(b"DWARFDWARFDWARF!");
+        b
+    }
+
+    /// A simulator app that install converts (a fat executable: its x86_64 slice goes) with a hosted test bundle's
+    /// .dSYM inside, where Xcode 27.2 writes it (PlugIns/T.xctest.dSYM): signed, the dSYM back in place as it was.
+    /// Before, rcodesign failed on its DWARF file: "__LINKEDIT isn't final Mach-O segment". Needs rcodesign.
+    #[test]
+    fn signing_leaves_dsyms_alone() {
+        if rcodesign().is_err() {
+            return eprintln!("skipped: no rcodesign");
+        }
+        let d = crate::aot::scratch().join(format!("devapp-dsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let app = d.join("Demo.app");
+        let sim = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/arm64/bench.sim")).unwrap();
+        let x86 = vec![0u8; 64]; // (its content is not read)
+        let mut fat = vec![];
+        for v in [FAT_MAGIC, 2, 0x0100_0007, 3, 64, x86.len() as u32, 0, CPU_TYPE_ARM64, 0, 64 + x86.len() as u32, sim.len() as u32, 0] {
+            fat.extend(v.to_be_bytes());
+        }
+        fat.resize(64, 0);
+        fat.extend(&x86);
+        fat.extend(&sim);
+        let dwarf = "PlugIns/T.xctest.dSYM/Contents/Resources/DWARF/T";
+        std::fs::create_dir_all(app.join(dwarf).parent().unwrap()).unwrap();
+        std::fs::create_dir_all(app.join("PlugIns/T.xctest")).unwrap();
+        std::fs::write(app.join("Demo"), &fat).unwrap();
+        std::fs::write(app.join("PlugIns/T.xctest/T"), &sim).unwrap();
+        std::fs::write(app.join(dwarf), dwarf_file()).unwrap();
+        let info = |exe: Option<&str>, id: &str, kind: &str| {
+            let mut d = plist::Dictionary::new();
+            if let Some(e) = exe {
+                d.insert("CFBundleExecutable".into(), e.into());
+            }
+            d.insert("CFBundleIdentifier".into(), id.into());
+            d.insert("CFBundlePackageType".into(), kind.into());
+            plist::Value::Dictionary(d)
+        };
+        info(Some("Demo"), "com.x.Demo", "APPL").to_file_xml(app.join("Info.plist")).unwrap();
+        info(Some("T"), "com.x.Demo.T", "BNDL").to_file_xml(app.join("PlugIns/T.xctest/Info.plist")).unwrap();
+        info(None, "com.apple.xcode.dsym.T", "dSYM").to_file_xml(app.join("PlugIns/T.xctest.dSYM/Contents/Info.plist")).unwrap();
+        let work = d.join("work");
+        let p = prepare(&app, &work).unwrap();
+        assert!(p.converted && p.app.starts_with(&work), "{p:?}");
+        assert!(p.app.join("_CodeSignature/CodeResources").is_file());
+        assert!(p.app.join("PlugIns/T.xctest/_CodeSignature/CodeResources").is_file());
+        assert_eq!(std::fs::read(p.app.join(dwarf)).unwrap(), dwarf_file());
+        let beside: Vec<String> = std::fs::read_dir(&work).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!beside.iter().any(|n| n.contains(".dsyms-")), "{beside:?}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
