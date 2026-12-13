@@ -16,7 +16,7 @@
 // Services are named by their properties (page/usage, display), not their addresses, so two frameworks compare.
 //
 // Usage: simhidcmp <SimulatorHID binary> <cases file>   (cases: "<name> <hex of the message from offset 0x18>" per
-// line, tests/indigo/goldens.txt's format; a line "create-digitizers" sends the host's touchscreens). Env as a phone's
+// line, tests/indigo/goldens.txt's format; a line "create-digitizers" sends the host's touchscreens, "sleep <s>" waits). Env as a phone's
 // backboardd: SIMULATOR_MODEL_IDENTIFIER, SIMULATOR_CAPABILITIES, HOME.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -322,7 +322,12 @@ static void settle(void) {
 	const int want = atomic_load(&sentinels) + 1;
 	send_raw(ind_key(0xfefe, 2, 3, 0));
 	for (int i = 0; i < 3000 && atomic_load(&sentinels) < want; i++) usleep(10000);
-	if (atomic_load(&sentinels) < want) fprintf(stderr, "simhidcmp: no sentinel after 30 s\n");
+	if (atomic_load(&sentinels) < want) {   // the framework stopped taking messages: no input from here on
+		fprintf(stderr, "simhidcmp: no sentinel after 30 s\n");
+		fprintf(out, "== hung\n");
+		fflush(out);
+		_exit(3);
+	}
 }
 
 static void send_msg(uint8_t* m) {
@@ -332,6 +337,15 @@ static void send_msg(uint8_t* m) {
 
 int main(int argc, char** argv) {
 	// leading KEY=VALUE arguments: the environment (tests/arm64/run.sh passes a fixed one)
+	// libmalloc reads its settings (MallocScribble: freed memory filled with 0x55, so a use after free shows) at start:
+	// given as arguments, the program starts again with them in its environment
+	for (int i = 1; i < argc && strchr(argv[i], '=') && argv[i][0] != '/'; i++)
+		if (!strncmp(argv[i], "Malloc", 6) && !getenv("SIMHIDCMP_REEXEC")) {
+			for (int k = 1; k < argc && strchr(argv[k], '=') && argv[k][0] != '/'; k++) putenv(argv[k]);
+			setenv("SIMHIDCMP_REEXEC", "1", 1);
+			execv(argv[0], argv);
+			perror("simhidcmp: exec");
+		}
 	while (argc > 1 && strchr(argv[1], '=') && argv[1][0] != '/') { putenv(argv[1]); argv++; argc--; }
 	if (argc < 3) { fprintf(stderr, "usage: simhidcmp [KEY=VALUE...] <SimulatorHID binary> <cases>\n"); return 2; }
 	out = stdout;
@@ -367,6 +381,13 @@ int main(int argc, char** argv) {
 			line[strcspn(line, "\r\n")] = 0;
 			if (!*line || *line == '#') continue;
 			char* sp = strchr(line, ' ');
+			unsigned secs;
+			if (sscanf(line, "sleep %u", &secs) == 1) {   // time passing (a removed service is freed 10 s later)
+				fprintf(out, "== %s\n", line);
+				sleep(secs);
+				settle();
+				continue;
+			}
 			if (!strcmp(line, "create-digitizers")) {
 				// as host/indigohid's create_digitizers: the main display built in, a second integrated one not
 				fprintf(out, "== create-digitizers\n");

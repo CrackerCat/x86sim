@@ -11,21 +11,24 @@ UUID = re.compile(r'"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12
 
 
 def cases(path):
+    with open(path, errors="replace") as f:
+        return cases_text(f.read())
+
+
+def cases_text(text):
     out, name = {"(start)": []}, "(start)"
     order = [name]
-    with open(path, errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if line.startswith("== "):
-                name = line[3:]
-                if name in out:   # the same case name again (create-digitizers): keep them apart
-                    name += "#%d" % len(order)
-                out[name] = []
-                order.append(name)
-                continue
-            # only the recorded lines (an NSArray dump of an assertion continues on indented lines)
-            if re.match(r"^(add|remove|terminate|event|client|assert|gskb|registered|notify-register) ", line):
-                out[name].append(UUID.sub('"<uuid>"', line))
+    for line in text.splitlines():
+        if line.startswith("== "):
+            name = line[3:]
+            if name in out:   # the same case name again (create-digitizers): keep them apart
+                name += "#%d" % len(order)
+            out[name] = []
+            order.append(name)
+            continue
+        # only the recorded lines (an NSArray dump of an assertion continues on indented lines)
+        if re.match(r"^(add|remove|terminate|event|client|assert|gskb|registered|notify-register) ", line):
+            out[name].append(UUID.sub('"<uuid>"', line))
     return order, out
 
 

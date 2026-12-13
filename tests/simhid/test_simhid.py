@@ -12,7 +12,7 @@ scratch copy), the same for ours. compare.py says what may differ (Apple's asser
     python3 tests/simhid/test_simhid.py                 ours vs the recorded answers (host/simhid/arm64*/ built)
     python3 tests/simhid/test_simhid.py --refresh       record Apple's again (needs its parts: x86sim dev setup sdk --xip)
 Env: X86SIM_PREFIX (Darling), A64_RUNTIME (the iOS runtime's RuntimeRoot), X86SIM_SCRATCH (work files)."""
-import os, shutil, struct, subprocess, sys, tempfile, unittest
+import os, plistlib, shutil, struct, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -55,8 +55,12 @@ class Rig:
         cc = os.environ.get("CC") or shutil.which("cc") or "gcc"
         subprocess.run([cc, "-O1", "-Wall", "-Werror", "-o", os.path.join(self.dir, "cases"), os.path.join(HERE, "cases.c"), "-lm"], check=True)
 
-    def cases(self, plat):
-        p = os.path.join(self.dir, "cases-%s.txt" % plat)
+    def cases(self, plat, malformed=False):
+        p = os.path.join(self.dir, "cases-%s%s.txt" % (plat, "-bad" if malformed else ""))
+        if malformed:
+            with open(p, "w") as f:
+                f.write(subprocess.run([os.path.join(self.dir, "cases"), plat, "--malformed"], capture_output=True, text=True, check=True).stdout)
+            return p
         with open(p, "w") as f:
             if plat != "tvos":   # host/indigohid makes no touchscreen on an Apple TV
                 f.write("create-digitizers\n")
@@ -65,15 +69,20 @@ class Rig:
             f.write(subprocess.run([os.path.join(self.dir, "cases"), plat], capture_output=True, text=True, check=True).stdout)
         return p
 
-    def run(self, plat, framework):
-        """simhidcmp's output for this framework binary"""
+    def run(self, plat, framework, malformed=False, services=None):
+        """simhidcmp's output for this framework binary (malformed: the malformed cases, freed memory scribbled over;
+        services: the dynamic services file it finds, as a dict)"""
         if os.path.exists(self.dyn):
             os.unlink(self.dyn)   # the dynamic services of the run before
+        if services is not None:
+            with open(self.dyn, "wb") as f:
+                plistlib.dump(services, f)
         fw = framework if plat == "ios" else as_ios(framework, os.path.join(self.dir, plat, "SimulatorHID.framework/SimulatorHID"))
         for attempt in range(2):
             r = subprocess.run([os.path.join(ROOT, "tests/arm64/run.sh"), os.path.join(self.dir, "simhidcmp"),
-                                "SIMULATOR_MODEL_IDENTIFIER=" + PLATFORMS[plat][2], "SIMULATOR_BOOT_TIME=1000",
-                                "/Volumes/SystemRoot" + fw, "/Volumes/SystemRoot" + self.cases(plat)],
+                                "SIMULATOR_MODEL_IDENTIFIER=" + PLATFORMS[plat][2], "SIMULATOR_BOOT_TIME=1000"]
+                               + (["MallocScribble=1"] if malformed else [])
+                               + ["/Volumes/SystemRoot" + fw, "/Volumes/SystemRoot" + self.cases(plat, malformed)],
                                capture_output=True, text=True, env=dict(self.env, TIMEOUT="900"))
             # a run killed from outside (Darling's container of the run before going away as this one starts): again
             if r.returncode >= 0 or attempt:
@@ -119,10 +128,45 @@ class OwnMatchesApple(unittest.TestCase):
         self.assertGreater(len(order), 100)
         self.assertEqual(bad, [], "\n".join(bad))
 
+    def malformed(self, plat):
+        """malformed messages and a damaged services file: ours goes on, and input still works after them"""
+        own = os.path.join(ROOT, "host/simhid", PLATFORMS[plat][1], "SimulatorHID.framework/SimulatorHID")
+        if not os.path.exists(own):
+            self.skipTest("not built: " + own)
+        out = self.rig.run(plat, own, malformed=True, services=DAMAGED)
+        self.assertNotIn("== hung", out, "stopped taking messages")
+        _, c = compare.cases_text(recorded(out))
+        self.assertIn("== end", out)
+        start = "\n".join(c["(start)"])
+        self.assertIn("registered", start)
+        # the good entry of the damaged file is restored, the bad ones left out (no keyboard replaced by a mouse)
+        self.assertIn("add d/4@x86Sim-display-7", start)
+        self.assertEqual(start.count("add 1/2"), 0, start)
+        self.assertTrue(any(l.startswith("event 1/6") for l in c["key_after_removes"]), c["key_after_removes"])
+        if plat != "tvos":
+            for k in ("bad_self_parent", "bad_forward_parent", "bad_parent_out_of_range"):
+                self.assertTrue(any(l.startswith("event d/4@x86Sim-main-display") for l in c[k]), (k, c[k]))
+            self.assertEqual([l for l in c["touch_after_remove"] if l.startswith(("event", "client"))], [])
+            self.assertTrue(any(l.startswith("event d/4@x86Sim-main-display") for l in c["touch_after_recreate"]))
+        self.assertTrue(any(l.startswith("event ff00/71") for l in c["bad_hand_length"]), c["bad_hand_length"])
+
+    def test_malformed_ios(self): self.malformed("ios")
+    def test_malformed_tvos(self): self.malformed("tvos")
+    def test_malformed_watchos(self): self.malformed("watchos")
+    def test_malformed_xros(self): self.malformed("xros")
+
     def test_ios(self): self.check("ios")
     def test_tvos(self): self.check("tvos")
     def test_watchos(self): self.check("watchos")
     def test_xros(self): self.check("xros")
+
+
+# a damaged $HOME/var/run/SimHIDDynamicServices.plist of this boot: one good entry among bad ones
+DAMAGED = {"SIMULATOR_BOOT_TIME": "1000", "dynamicServices": {
+    "1": "not a dictionary", "2": {"type": "3"}, "3": {"type": 3, "properties": "not a dictionary"},
+    "1073741826": {"type": 3, "properties": {"isBuiltIn": True}}, "1073741828": {"type": 3, "properties": {"displayUID": 5}},
+    "100": {"type": 1, "properties": {}}, "54": {"type": [1]}, "1073741830": {"type": 9},
+    "1073741831": {"type": 3, "properties": {"displayUID": "x86Sim-display-7", "isBuiltIn": False}}}}
 
 
 def refresh():

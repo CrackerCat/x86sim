@@ -52,8 +52,67 @@ static uint8_t* paloma(int hands, int pinchL, int pinchR, uint16_t phL, uint16_t
 	return m;
 }
 
+// Malformed messages (x86Sim's own only: Apple's hangs or ends backboardd on most of them), each followed by a check
+// that input still works; test_simhid.py says what each case must give.
+static uint8_t* digitizer(unsigned count, uint32_t target) {
+	uint8_t* m = ind_new(count);
+	for (unsigned i = 0; i < count; i++) {
+		unsigned o = 0x20 + i * IND_PAYLOAD;
+		ind_u32(m, o, IND_T_DIGITIZER); ind_stamp(m, o, 1000 + i);
+		ind_u32(m, o + 0x10, i); ind_u32(m, o + 0x14, 2 + i); ind_u32(m, o + 0x18, 3);
+		ind_f64(m, o + 0x1c, 0.5); ind_f64(m, o + 0x24, 0.5);
+		ind_u32(m, o + 0x44, 1); ind_u32(m, o + 0x48, 1);
+		ind_u32(m, o + 0x4c, target); ind_u32(m, o + 0x50, 1); ind_u32(m, o + 0x54, i ? 2 : 3);
+		m[o + 0x90] = 0xff;
+	}
+	return m;
+}
+static void malformed(int tv) {
+	if (!tv) puts("create-digitizers");
+	// a payload whose parent is itself (Apple's: IOHIDEventAppendEvent(e, e) never returns: no input after it)
+	uint8_t* m = digitizer(2, 0x32); m[0x20 + IND_PAYLOAD + 0x90] = 1;
+	dump("bad_self_parent", m);
+	// the trackpad's frame: payload 0 is a child too, naming itself
+	m = digitizer(2, 0x35); m[0x20 + 0x90] = 0;
+	dump("bad_self_parent_trackpad", m);
+	// a parent that comes later, and a payload naming the one that was left without a parent
+	m = digitizer(3, 0x32); m[0x20 + IND_PAYLOAD + 0x90] = 2; m[0x20 + 2 * IND_PAYLOAD + 0x90] = 1;
+	dump("bad_forward_parent", m);
+	m = digitizer(3, 0x32); m[0x20 + IND_PAYLOAD + 0x90] = 0xfe;
+	dump("bad_parent_out_of_range", m);
+	// look and pinch with a hand's data length far past the payload, to the selection stream (301: every platform)
+	{
+		uint8_t* p = ind_new(1);
+		ind_u32(p, 0x20, 1); ind_stamp(p, 0x20, 5000); ind_u32(p, 0x30, 301);
+		ind_u32(p, 0x34, 0xffffffffu); ind_u32(p, 0x3b, 0x7fffffffu);
+		dump("bad_hand_length", p);
+	}
+	// payloads shorter than the event's fields: the rest reads 0
+	m = digitizer(2, tv ? 100 : 0x32); ind_u32(m, 0x18, 0x40);
+	dump("bad_short_payloads", m);
+	// the host removing the built-in touchscreen, a touch to 0x32 once it is freed, then the touchscreen back
+	if (!tv) {
+		dump("remove_builtin", ind_service(2, 0x40000001));
+		puts("sleep 11");
+		struct ind_touch_state st = { 0 };
+		const double p[2] = { 0.5, 0.5 };
+		dump("touch_after_remove", ind_touch(&st, p, NULL, IND_TGT_TOUCH, IND_NS_LDOWN, 1, 1, 0, 0));
+		puts("create-digitizers");
+		dump("touch_after_recreate", ind_touch(&st, p, NULL, IND_TGT_TOUCH, IND_NS_LUP, 1, 1, 0, 100000000));
+	}
+	// removes of fixed services (the keyboard, the buttons, the game controller), then a key
+	dump("remove_keyboard", ({ uint8_t* r = ind_service(2, 100); r; }));
+	dump("remove_keyboard_as_mouse", ind_service(6, 100));
+	dump("remove_buttons_as_trackpad", ind_service(4, tv ? 21 : 51));
+	dump("remove_gamepad", ind_service(8, 11));
+	puts("sleep 11");
+	dump("key_after_removes", ind_key(4, 1, 3, 0));
+	dump("key_after_removes_up", ind_key(4, 2, 3, 0));
+}
+
 int main(int argc, char** argv) {
 	const char* plat = argc > 1 ? argv[1] : "ios";
+	if (argc > 2 && !strcmp(argv[2], "--malformed")) { malformed(!strcmp(plat, "tvos")); return 0; }
 	const int tv = !strcmp(plat, "tvos"), watch = !strcmp(plat, "watchos"), ios = !strcmp(plat, "ios"), xr = !strcmp(plat, "xros");
 	const uint32_t buttons = tv ? 21 : 0x33;
 	uint64_t ns = 1000000;

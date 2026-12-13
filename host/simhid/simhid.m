@@ -109,6 +109,7 @@ typedef struct VService {
 	IOHIDServiceRef service;
 	bool connected;
 	bool upstream;   // Apple TV remote motion: properties it does not have go to com.apple.iphonesimulator.upstream (none here)
+	bool fixed;      // one of the services made at start: the host's remove operations leave it alone
 } VService;
 
 // Apple's virtual-service callback table: open, close, copyProperty, setProperty, setEventCallback, schedule,
@@ -198,6 +199,7 @@ static NSDictionary* pairs_props(NSArray* pairs, int page, int usage, NSDictiona
 }
 static VService* add_fixed(NSString* name, NSDictionary* props, const uint32_t* targets, int n) {
 	VService* s = service_new([@"com.apple.SimulatorHID." stringByAppendingString:name], props, NULL);
+	s->fixed = true;
 	for (int i = 0; i < n; i++) map_target(targets[i], s);
 	service_connect(s);
 	return s;
@@ -248,14 +250,21 @@ static void create_digitizer(uint32_t target, NSString* uid, bool builtin) {
 	if (!builtin || !dtuhidd_active) service_connect(s);
 	created_dynamic(target, 3, @{ @"displayUID": uid, @"isBuiltIn": @(builtin) });
 }
+// a service the host made (a touchscreen, the mouse, the trackpad, CarPlay's) goes away with every target it has (the
+// built-in touchscreen is also 0x32); one of the fixed services is not the host's to remove. (Apple's removes only the
+// target named and keeps 0x32 on a touchscreen it disconnected, whose next touch raises in backboardd.)
 static void remove_service_at(uint32_t target) {
 	VService* s = service_for(target);
 	if (!s) return;
-	map_target(target, NULL);
+	if (s->fixed) { slog("service 0x%x (%s) is not the host's: not removed", target, [s->ident UTF8String]); return; }
+	for (NSNumber* k in [all_services allKeys])
+		if ([all_services[k] pointerValue] == s) { map_target([k unsignedIntValue], NULL); removed_dynamic([k unsignedIntValue]); }
 	if (s == builtin_digitizer) { builtin_digitizer = NULL; got_digitizer = false; }
+	if (s == keyboard_svc) keyboard_svc = NULL;
+	if (s == buttons_svc) buttons_svc = NULL;
+	if (s == gamepad_svc) gamepad_svc = NULL;
 	service_disconnect(s);
 	service_release_later(s);
-	removed_dynamic(target);
 }
 static void create_pointer(uint32_t id, bool trackpad) {
 	NSString* ident = [NSString stringWithFormat:@"com.apple.SimulatorHID.TrackpadService.%u", id];
@@ -291,24 +300,39 @@ static void create_carplay(uint32_t id, bool digitizer) {
 	created_dynamic(id, 4, @{ @"hasDigitizer": @(digitizer) });
 }
 
+// every value checked: a damaged file (or one of an older x86Sim) loses its bad entries, never the init
 static void load_dynamic(void) {
 	NSString* p = dynamic_path();
 	NSDictionary* d = p ? [NSDictionary dictionaryWithContentsOfFile:p] : nil;
 	NSString* gen = [NSProcessInfo processInfo].environment[@"SIMULATOR_BOOT_TIME"];
 	if (![d isKindOfClass:[NSDictionary class]] || !gen || ![d[@"SIMULATOR_BOOT_TIME"] isEqual:gen]) return;
 	NSDictionary* ds = d[@"dynamicServices"];
-	for (NSString* k in [ds isKindOfClass:[NSDictionary class]] ? ds : @{}) {
-		const uint32_t id = (uint32_t)[k longLongValue];
+	if (![ds isKindOfClass:[NSDictionary class]]) return;
+	for (id k in [ds allKeys]) {
 		NSDictionary* e = ds[k];
-		NSDictionary* props = e[@"properties"];
-		switch ([e[@"type"] unsignedIntegerValue]) {
+		if (![k isKindOfClass:[NSString class]] || ![e isKindOfClass:[NSDictionary class]] || ![e[@"type"] isKindOfClass:[NSNumber class]]) {
+			slog("dynamic services: a bad entry left out");
+			continue;
+		}
+		const uint32_t id = (uint32_t)[k longLongValue];
+		NSDictionary* props = [e[@"properties"] isKindOfClass:[NSDictionary class]] ? e[@"properties"] : @{};
+		NSString* uid = [props[@"displayUID"] isKindOfClass:[NSString class]] ? props[@"displayUID"] : nil;
+		const bool builtin = [props[@"isBuiltIn"] isKindOfClass:[NSNumber class]] && [props[@"isBuiltIn"] boolValue];
+		const bool digitizer = [props[@"hasDigitizer"] isKindOfClass:[NSNumber class]] && [props[@"hasDigitizer"] boolValue];
+		const NSUInteger type = [e[@"type"] unsignedIntegerValue];
+		VService* there = service_for(id);
+		if (there && there->fixed) { slog("dynamic services: 0x%x is a fixed service's: left out", id); continue; }
+		switch (type) {
 		case 1: create_pointer(id, false); break;
 		case 2: create_pointer(id, true); break;
-		case 3: create_digitizer(id, props[@"displayUID"], [props[@"isBuiltIn"] boolValue]); break;
-		case 4: create_carplay(id, [props[@"hasDigitizer"] boolValue]); break;
-		default: slog("Unexpected dynamic service type: %s", [[e[@"type"] description] UTF8String]);
+		case 3:
+			if (!uid.length || uid.length > 63) { slog("dynamic services: touchscreen 0x%x without a display UID: left out", id); continue; }
+			create_digitizer(id, uid, builtin);
+			break;
+		case 4: create_carplay(id, digitizer); break;
+		default: slog("Unexpected dynamic service type: %lu", (unsigned long)type); continue;
 		}
-		slog("restored the host's service 0x%x (%s)", id, [[e[@"type"] description] UTF8String]);
+		slog("restored the host's service 0x%x (type %lu)", id, (unsigned long)type);
 	}
 }
 
@@ -388,7 +412,8 @@ static void manager_init(void) {
 	add_fixed(@"PalomaPoseService", pairs_props(@[ @[ @0xff00, @0x72 ] ], 0xff00, 0x72, builtin), pose_t, 1);
 	add_fixed(@"SelectionStreamService", pairs_props(@[ @[ @0xff00, @0x71 ] ], 0xff00, 0x71, builtin), sel_t, 1);
 	add_fixed(@"ManipulatorService", pairs_props(@[ @[ @0xff00, @0x6f ] ], 0xff00, 0x6f, builtin), man_t, 1);
-	load_dynamic();
+	@try { load_dynamic(); }
+	@catch (NSException* x) { slog("dynamic services not restored: %s", [[x description] UTF8String]); }
 }
 // dtuhidd's state: read now and at each change (not under mgr_mu: dtuhidd_changed takes it)
 static void watch_dtuhidd(void) {
@@ -401,6 +426,9 @@ static void watch_dtuhidd(void) {
 // ---- Indigo payloads into IOHIDEvents (Apple's __IOHIDEventFromIndigoHIDData). A payload (IndigoHIDData, 0xa0 bytes,
 // packed): u32 type, u64 timestamp at +4 (ns when bit 0 of +0x91 is set: turned into mach ticks), u32 options at +0xc,
 // the event from +0x10, s8 parent index at +0x90.
+// Every payload is read from a zeroed copy of IND_PAYLOAD_SIZE bytes (a shorter payload's rest reads 0), and no length
+// taken from a message reaches past it.
+#define IND_PAYLOAD_SIZE 0xa0u
 #define P32(o) (*(const uint32_t*)(p + (o)))
 #define PF64(o) ({ double v_; memcpy(&v_, p + (o), 8); v_; })
 #define PF32(o) ({ float v_; memcpy(&v_, p + (o), 4); (double)v_; })
@@ -439,7 +467,10 @@ static IOHIDEventRef paloma_collection(const uint8_t* p, uint64_t ts) {
 			{ 0x14, 0x18, 0x23, 0x47, 0x57, 2 }, { 0x1b, 0x1f, 0x25, 0x67, 0x77, opt } };
 		IOHIDEventRef hand[2];
 		for (int i = 0; i < 2; i++) {
-			hand[i] = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x70, 0xd, p + h[i].data, P32(h[i].len), h[i].options);
+			// the hand's data, at most what the payload has after it (real messages carry 3 bytes)
+			uint32_t len = P32(h[i].len);
+			if (len > IND_PAYLOAD_SIZE - h[i].data) len = IND_PAYLOAD_SIZE - h[i].data;
+			hand[i] = IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x70, 0xd, p + h[i].data, len, h[i].options);
 			uint16_t ph; memcpy(&ph, p + h[i].phase, 2);
 			IOHIDEventSetPhase(hand[i], ph);
 			IOHIDEventRef t = IOHIDEventCreateTranslationEvent(kCFAllocatorDefault, ts, PF32(h[i].pos), PF32(h[i].pos + 4), PF32(h[i].pos + 8), opt);
@@ -493,7 +524,7 @@ static IOHIDEventRef type1_event(const uint8_t* p, uint64_t ts, uint32_t v) {
 #if P_WATCH
 	if (v == 0x46) { watch_gesture(P32(0x14)); return NULL; }
 #endif
-	uint32_t len = v > 0x8c ? 0x8c : v;   // Apple's takes <v> bytes from +0x14 (the payload has 0x8c left)
+	uint32_t len = v > IND_PAYLOAD_SIZE - 0x14 ? IND_PAYLOAD_SIZE - 0x14 : v;   // Apple's takes <v> bytes from +0x14, past the payload
 	return IOHIDEventCreateVendorDefinedEvent(kCFAllocatorDefault, ts, 0xff00, 0x10, 0xd, p + 0x14, len, P32(0xc));
 }
 
@@ -659,12 +690,16 @@ static void ensure_active(const uint8_t* p, VService* s) {
 	}
 }
 
-static void handle_message(uint8_t* m, size_t size) {
+static void handle_message(const uint8_t* m, size_t size) {
 	if (size < 0x20) return;
-	const uint32_t psize = *(uint32_t*)(m + 0x18);
+	const uint32_t psize = *(const uint32_t*)(m + 0x18);
 	const unsigned count = m[0x1c];
-	uint8_t* p0 = m + 0x20;
 	if (psize < 0x10 || 0x20 + (size_t)psize * count > size || !count) { slog("short message (%zu bytes)", size); return; }
+	// each payload copied into IND_PAYLOAD_SIZE zeroed bytes: what a short payload does not have reads 0
+	uint8_t (*pl)[IND_PAYLOAD_SIZE] = calloc(count, IND_PAYLOAD_SIZE);
+	if (!pl) return;
+	for (unsigned i = 0; i < count; i++) memcpy(pl[i], m + 0x20 + (size_t)i * psize, psize < IND_PAYLOAD_SIZE ? psize : IND_PAYLOAD_SIZE);
+	uint8_t* p0 = pl[0];
 	if (*(uint32_t*)p0 == 0x7fff0001) {   // a service operation
 		const uint32_t op = *(uint32_t*)(p0 + 0x10), target = *(uint32_t*)(p0 + 0x20);
 		pthread_mutex_lock(&mgr_mu);
@@ -674,7 +709,7 @@ static void handle_message(uint8_t* m, size_t size) {
 			char uid[65] = { 0 };
 			memcpy(uid, p0 + 0x25, 64);
 			if (strnlen((char*)p0 + 0x25, 64) >= 64) slog("display UID too long");
-			NSString* u = @(uid);
+			NSString* u = [NSString stringWithUTF8String:uid];
 			if (u.length) create_digitizer(target, u, p0[0x24] != 0); else slog("touchscreen 0x%x without a display UID", target);
 			break;
 		}
@@ -692,6 +727,7 @@ static void handle_message(uint8_t* m, size_t size) {
 #endif
 		}
 		pthread_mutex_unlock(&mgr_mu);
+		free(pl);
 		return;
 	}
 	// the event: the first payload's, its children the others' (each appended to the payload its +0x90 names, -1 the
@@ -701,7 +737,7 @@ static void handle_message(uint8_t* m, size_t size) {
 	IOHIDEventRef slot[256] = { NULL };
 	if (*(uint32_t*)p0 == 0xb && *(uint32_t*)(p0 + 0x4c) == 0x35) {
 		const uint8_t* ptr = NULL;
-		for (unsigned i = 0; i < count; i++) if (*(uint32_t*)(p0 + i * psize) == 0x11) ptr = p0 + i * psize;
+		for (unsigned i = 0; i < count; i++) if (*(uint32_t*)pl[i] == 0x11) ptr = pl[i];
 		double dx = 0, dy = 0, dz = 0; uint32_t b = 0;
 		if (ptr) { memcpy(&dx, ptr + 0x10, 8); memcpy(&dy, ptr + 0x18, 8); memcpy(&dz, ptr + 0x20, 8); b = *(uint32_t*)(ptr + 0x28); }
 		top = IOHIDEventCreateRelativePointerEvent(kCFAllocatorDefault, mach_absolute_time(), dx, dy, dz, b, b, 0);
@@ -710,24 +746,35 @@ static void handle_message(uint8_t* m, size_t size) {
 		top = event_from(p0);
 		first = 1;
 	}
-	if (!top) return;
+	if (!top) { free(pl); return; }
 	slot[0] = top;
 	for (unsigned i = first; i < count; i++) {
-		uint8_t* p = p0 + i * psize;
+		uint8_t* p = pl[i];
 		IOHIDEventRef e = event_from(p);
 		if (!e) { slot[i] = NULL; continue; }
 		if (IOHIDEventGetType(e) == 6 && (IOHIDEventGetEventFlags(e) & 0x10000)) { slot[i] = NULL; CFRelease(e); continue; }
-		slot[i] = e;
+		// the parent: an earlier payload's event (one that is in the tree), else the top. Apple's takes any index:
+		// its own payload's (an event appended to itself never returns) or a later one's (nothing there yet)
 		IOHIDEventRef parent = top;
-		if (psize >= 0x91 && (int8_t)p[0x90] != -1) parent = slot[(uint8_t)p[0x90]];
-		if (parent) IOHIDEventAppendEvent(parent, e, 0);
+		if (psize >= 0x91 && (int8_t)p[0x90] != -1) {
+			const unsigned j = (uint8_t)p[0x90];
+			if (j < i && slot[j]) parent = slot[j];
+			else slog("payload %u names payload %u as its parent: under the top", i, j);
+		}
+		if (parent == e) parent = NULL;
+		if (parent) { IOHIDEventAppendEvent(parent, e, 0); slot[i] = e; }   // kept alive by its parent
+		else slot[i] = NULL;
 		CFRelease(e);
 	}
+	free(pl);
 	pthread_mutex_lock(&mgr_mu);
 	bool drop;
-	VService* s = service_for_payload(p0, &drop);
+	uint8_t head[IND_PAYLOAD_SIZE];
+	memset(head, 0, sizeof head);
+	memcpy(head, m + 0x20, psize < IND_PAYLOAD_SIZE ? psize : IND_PAYLOAD_SIZE);
+	VService* s = service_for_payload(head, &drop);
 	if (s) {
-		ensure_active(p0, s);
+		ensure_active(head, s);
 		if (s->connected) _IOHIDServiceDispatchEvent(s->service, top);
 		else slog("event for the disconnected %s dropped", [s->ident UTF8String]);
 	} else if (!drop && client) IOHIDEventSystemClientDispatchEvent(client, top);
@@ -751,6 +798,8 @@ static void* receive_thread(void* arg) {
 			continue;
 		}
 		if (kr) { slog("Failed to retrieve HID event.  Result = 0x%08x.", kr); usleep(100000); continue; }
+		// an Indigo message carries no ports or memory: one that does is not the host's
+		if (h->msgh_bits & MACH_MSGH_BITS_COMPLEX) { slog("a complex message (id %d) dropped", h->msgh_id); sh_mach_msg_destroy(h); continue; }
 		@autoreleasepool { handle_message(buf, h->msgh_size); }
 		sh_mach_msg_destroy(h);
 	}
