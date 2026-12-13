@@ -13,10 +13,11 @@ use metal2vulkan::pipeline::{
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
+use metal2vulkan_air::abi::{Builtin, ParamRole};
 use metal2vulkan_runtime::{
     BlitCommandEncoder, Buffer, BufferLayout, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, DepthStencilState, Device, DispatchType,
-    HostBytes, IndexBuffer, IndexClass, LoadAction, MemoryClass, NumberedSampler, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, Resource, ResourceUsage, SamplerState,
-    ScissorRect, SharedEvent, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, Viewport,
+    HostBytes, IndexBuffer, IndexClass, LoadAction, MemoryClass, NumberedSampler, PrecisionNote, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, Resource, ResourceUsage,
+    SamplerState, ScissorRect, SharedEvent, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, Viewport,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -352,6 +353,30 @@ fn own_buffer(device: &Device, len: u64) -> Res<Buffer> {
     device.new_buffer(block.id, 0, len.max(1), Some(0)).map_err(err("new_buffer"))
 }
 
+// A draw per triangle changes [[primitive_id]] and the bases a vertex function can read. Leave such a pipeline alone.
+fn can_split(stage: &StageSource) -> bool {
+    let StageSource::Function(f) = stage else { return false };
+    let mut meter = metal2vulkan_air::budget::Meter::new(&metal2vulkan::Budget::standard());
+    let Ok(d) = metal2vulkan_air::decode(f.function.bitcode(), &mut meter) else { return false };
+    let Ok(entry) = metal2vulkan_air::canon::select(&d.module, &d.abi, f.function.info().name) else { return false };
+    !entry.params.iter().any(|p| matches!(p.role, ParamRole::Builtin(Builtin::PrimitiveId | Builtin::BaseVertex | Builtin::BaseInstance)))
+}
+
+// x86Sim (#385): the runtime orders a colour attachment read after earlier draws, not earlier fragments of the same
+// draw. Give it one triangle at a time in Metal's primitive order, all of one instance before the next.
+fn draw_triangles<E>(split: bool, p: PrimitiveType, count: u32, inst: u32, base: u32, mut draw: impl FnMut(u32, u32, u32, u32) -> Result<(), E>) -> Result<(), E> {
+    // Bound the commands one guest draw can make. Larger draws keep the runtime's unordered fetch.
+    if !split || p != PrimitiveType::Triangle || count < 3 || !count.is_multiple_of(3) || !(2..=4096).contains(&(u64::from(count / 3) * u64::from(inst))) {
+        return draw(0, count, inst, base);
+    }
+    for i in 0..inst {
+        for first in (0..count).step_by(3) {
+            draw(first, 3, 1, base.wrapping_add(i))?;
+        }
+    }
+    Ok(())
+}
+
 /// A MAP_SHARED mapping of a memfd from metalhostd.
 struct Mapping {
     base: *mut u8,
@@ -533,7 +558,7 @@ enum Obj {
     Func(FunctionDescriptor),
     Pso(ComputePipelineState),
     Sampler(SamplerState),
-    Rps(RenderPipelineState),
+    Rps(RenderPipelineState, bool),
     /// A render pipeline whose functions did not translate. The app gets a pipeline object anyway: draws with it are
     /// skipped. Refusing it (a nil pipeline) let the app draw with nil, and Apple's MTLSimImplementation in metalhostd
     /// aborts the whole host for that ("Attempting to draw with nil pipeline state"): every app lost its GPU connection
@@ -622,6 +647,7 @@ pub struct State {
     objs: HashMap<u64, Obj>,
     /// The current encoder's pipeline is an Obj::RpsFailed / PsoFailed: its draws / dispatches are skipped
     skip_draws: Cell<bool>,
+    split_triangles: Cell<bool>,
     mirrors: HashMap<u64, Mirror>,
     /// The buffers the commands of the command buffer being committed looked up, and the buffers behind the
     /// textures they looked up: the mirrors copied to the GPU before it and back after it (`cb_commit`). The GPU
@@ -750,7 +776,7 @@ impl State {
                 Obj::Func(_) => 5,
                 Obj::Pso(_) | Obj::PsoFailed => 6,
                 Obj::Sampler(_) => 7,
-                Obj::Rps(_) | Obj::RpsFailed => 8,
+                Obj::Rps(..) | Obj::RpsFailed => 8,
                 Obj::Dss(_) => 9,
             };
             n[k] += 1;
@@ -874,6 +900,7 @@ impl State {
             device,
             objs: HashMap::new(),
             skip_draws: Cell::new(false),
+            split_triangles: Cell::new(false),
             mirrors: HashMap::new(),
             touched: Default::default(),
             read_proxies: Default::default(),
@@ -1005,9 +1032,9 @@ impl State {
             _ => Err(format!("no sampler {id:#x}")),
         }
     }
-    fn rps(&self, id: u64) -> Res<&RenderPipelineState> {
+    fn rps(&self, id: u64) -> Res<(&RenderPipelineState, bool)> {
         match self.objs.get(&id) {
-            Some(Obj::Rps(p)) => Ok(p),
+            Some(Obj::Rps(p, split)) => Ok((p, *split)),
             _ => Err(format!("no render pipeline state {id:#x}")),
         }
     }
@@ -1832,18 +1859,24 @@ impl State {
                 return Err(format!("new_render_pipeline_state: {e}"));
             }
         };
+        let fetch = p.precision_notes().contains(&PrecisionNote::UnorderedFetchWithinDraw);
+        let split = fetch
+            && desc.fragment.as_ref().is_some_and(can_split)
+            && can_split(&desc.vertex)
+            && !desc.vertex_descriptor.as_ref().is_some_and(|vd| vd.layouts.values().any(|l| l.step_function == VertexStepFunction::PerInstance && l.step_rate > 1));
         if self.log || KNOBS.log_passes {
             let name = |f: u64| self.func_src.get(&f).map(|(_, n)| n.clone()).unwrap_or_default();
             PIPE_NAMES.with(|m| m.borrow_mut().insert(id, name(ff)));
             eprintln!(
-                "mtlvk: render pipeline {id:#x} {}/{}: colors [{}] depth {df} stencil {sf} samples {samples} ({:.1} ms)",
+                "mtlvk: render pipeline {id:#x} {}/{}: colors [{}] depth {df} stencil {sf} samples {samples}{} ({:.1} ms)",
                 name(vf),
                 name(ff),
                 formats.join(" "),
+                if fetch { " framebuffer fetch" } else { "" },
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
-        self.objs.insert(id, Obj::Rps(p));
+        self.objs.insert(id, Obj::Rps(p, split));
         Ok(())
     }
 
@@ -2049,6 +2082,7 @@ impl State {
                             .collect();
                     }
                     self.skip_draws.set(false);
+                    self.split_triangles.set(false);
                     SKIP_PASS_RESOLVES.with(|c| c.set(resolves));
                     SKIP_PASS.with(|c| c.set(KNOBS.skip_resolve_draws && resolves));
                     enc = Enc::Render(Box::new(cb.render_command_encoder(&pass).map_err(err("render encoder"))?));
@@ -2613,7 +2647,9 @@ impl State {
                 }
                 self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
                 if !failed {
-                    enc.set_render_pipeline_state(self.rps(id)?).map_err(e)?;
+                    let (pipeline, split) = self.rps(id)?;
+                    enc.set_render_pipeline_state(pipeline).map_err(e)?;
+                    self.split_triangles.set(split);
                 }
             }
             C_RE_BUFFER => {
@@ -2746,7 +2782,9 @@ impl State {
                 }
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
-                    self.drawn(enc.draw_primitives(p, start, count, inst, base));
+                    self.drawn(draw_triangles(self.split_triangles.get(), p, count, inst, base, |first, n, instances, b| {
+                        enc.draw_primitives(p, start.wrapping_add(first), n, instances, b)
+                    }));
                 }
             }
             C_RE_DRAW_INDEXED => {
@@ -2758,8 +2796,13 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
-                    let indices = IndexBuffer { buffer: self.buf(ib)?, offset: off, index_type: it };
-                    self.drawn(enc.draw_indexed_primitives(p, count, indices, inst, base_vertex, base_inst));
+                    let buffer = self.buf(ib)?;
+                    let size = if it == IndexType::UInt16 { 2 } else { 4 };
+                    let split = self.split_triangles.get() && buffer.length().saturating_sub(off) >= u64::from(count) * size;
+                    self.drawn(draw_triangles(split, p, count, inst, base_inst, |first, n, instances, b| {
+                        let indices = IndexBuffer { buffer, offset: off + u64::from(first) * size, index_type: it };
+                        enc.draw_indexed_primitives(p, n, indices, instances, base_vertex, b)
+                    }));
                 }
             }
             C_RE_DRAW_INDIRECT => {
@@ -4027,6 +4070,25 @@ fn selftest_reach(device: &Device, metallib: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framebuffer_fetch_in_primitive_order() {
+        let calls = |split, p, count, inst| {
+            let mut v = Vec::new();
+            draw_triangles(split, p, count, inst, 7, |first, n, instances, base| {
+                v.push((first, n, instances, base));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            v
+        };
+        let tri = PrimitiveType::Triangle;
+        assert_eq!(calls(true, tri, 6, 2), [(0, 3, 1, 7), (3, 3, 1, 7), (0, 3, 1, 8), (3, 3, 1, 8)]);
+        assert_eq!(calls(false, tri, 6, 2), [(0, 6, 2, 7)]);
+        assert_eq!(calls(true, PrimitiveType::TriangleStrip, 6, 2), [(0, 6, 2, 7)]);
+        assert_eq!(calls(true, tri, 0, u32::MAX), [(0, 0, u32::MAX, 7)]);
+        assert_eq!(calls(true, tri, 6, u32::MAX), [(0, 6, u32::MAX, 7)]);
+    }
 
     /// VKMTL_CPS_NEW's stage input block as metalhostd writes it (vk_put_stage_input): the check
     /// p27-pipeline-layout-descriptors' two floats per thread in x, plus a dynamic-stride layout and an indexed step.
