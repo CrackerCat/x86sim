@@ -98,7 +98,9 @@ x86sim test qa --xctestrun F.xctestrun --result-bundle R.xcresult   # also an Xc
   Opts plan: the same xccov report as Xcode's); a plan target's Swift Testing `selectedTags` / `skippedTags`
   (the `.xctestrun`'s `OnlyTestingTags` / `SkipTestingTags`, XCTestConfiguration's tag selection: only / all but the
   tagged tests run, XCTest's own bypassed with tags to run, as on Apple's simulator). The plan's targets run in its order, and a configuration's language and
-  region are its testables' in the bundle.
+  region are its testables' in the bundle. A plan's StoreKit configuration (`storeKitConfigurationFileReference`) is
+  left out of the build the same way, with a warning: Xcode 27.2 writes the same `.xctestrun` with or without it, and
+  StoreKit Testing in Xcode is not supported here yet, so the tests run without the `.storekit` file.
 - **Test plans**: a scheme's test plan (`.xctestplan`) gives an `.xctestrun` with one set of targets per
   configuration (Swift Build writes it in `build-for-testing`: each configuration's environment, arguments,
   language and region, skipped and selected tests, time limits); `x86sim test` runs every configuration in turn
