@@ -1740,7 +1740,7 @@ One that waits, as `x86sim limits` shows it
 |---|---|---|---|
 | `detail` | string | always |  |
 | `fix` | string | always | what to do (empty when nothing); `x86sim dev setup <piece>` when x86Sim can do it |
-| `id` | string | always | swift, xtool, packages, sdk, tools, sysroot, device, cocoapods, rust, swiftbuild, carthage, xcodegen, tuist, lldb, xcresulttool |
+| `id` | string | always | swift, xtool, packages, sdk, tools, sysroot, device, cocoapods, rust, swiftbuild, metal, carthage, xcodegen, tuist, lldb, xcresulttool |
 | `state` | string | always | ok, missing, stale (installed, but not the pinned version), warn (optional / partly there) |
 | `title` | string | always |  |
 <!-- /fields -->

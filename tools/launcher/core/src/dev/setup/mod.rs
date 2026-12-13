@@ -12,6 +12,7 @@ pub mod dotnet;
 pub mod flutter;
 pub mod gen;
 pub mod job;
+pub mod metal;
 pub mod nosdk;
 pub mod pods;
 pub mod rust;

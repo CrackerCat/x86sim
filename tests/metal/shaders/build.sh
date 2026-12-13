@@ -1,6 +1,6 @@
 #!/bin/sh
 # x86Sim: compile probe.metal for the iOS simulator (AIR + metallib) on Linux: Apple's Metal toolchain under Darling
-# (build/linux-metal.sh through build/linux-bin/xcrun; build/metal-toolchain.py fetch installs it).
+# (build/linux-metal.sh through build/linux-bin/xcrun; x86sim dev setup metal installs it).
 # Outputs: probe.air (AIR bitcode), probe.metallib, probe.ll (disassembled AIR when the toolchain has a disassembler),
 # and the copies mtlprobe embeds: probe_metallib.h, probe_source.h (rebuild mtlprobe afterwards:
 # build/mac-build-arm64-shims.sh mtlprobe, and X86SIM_PLATFORM=tvos|watchos for the others).
