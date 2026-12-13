@@ -286,12 +286,11 @@ pub fn fetches() -> Vec<Fetch> {
     let mut out: Vec<Fetch> = vec![];
     let mut groups: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new(); // pgid -> comms
     let mut found: Vec<(u32, u32, String)> = vec![]; // pid, pgid, build
-    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
-        let stat = proc_read(pid, "stat");
-        let Some(rest) = stat.rsplit(')').next() else { continue };
-        let pgid: u32 = rest.split_whitespace().nth(2).and_then(|x| x.parse().ok()).unwrap_or(0);
-        let comm = proc_read(pid, "comm").trim().to_string();
+    // the processes: in a page's poll (instance::showing) from the hub's shared /proc snapshot (#308: the page asks
+    // every 2 s); a cancel or a discard asks outside one and sees them now
+    let table = crate::instance::proc_table();
+    for (&pid, r) in table.iter() {
+        let (pgid, comm) = (r.pgid, r.comm.clone());
         // `x86sim runtime fetch BUILD` (fetch), or `x86sim ctl runtime fetch BUILD`
         if comm.starts_with("x86sim") {
             let cl = proc_read(pid, "cmdline");

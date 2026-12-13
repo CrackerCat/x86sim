@@ -20,13 +20,45 @@ fn dump() -> PathBuf {
 
 /// The frame from `src` written to `dst` as PNG, turned by `rot` (a panel's mounting: Frame::png); what was written
 pub fn write(src: &Path, dst: &Path, div: u32, rot: u32) -> Result<String> {
+    Ok(shot(src, dst, div, rot, None)?.line)
+}
+
+/// A frame written by [`shot`]: its number and publish time (CLOCK_REALTIME ns; 0 from a dump file), the picture's
+/// size, and with `fresh` asked whether it was published after the request
+pub struct Shot {
+    pub line: String,
+    pub seq: u64,
+    pub t_ns: u64,
+    pub w: u32,
+    pub h: u32,
+    pub fresh: Option<bool>,
+}
+
+/// [`write`]; `fresh`: from a ring, wait up to that long for a frame published after this call if there is none yet
+pub fn shot(src: &Path, dst: &Path, div: u32, rot: u32, fresh: Option<std::time::Duration>) -> Result<Shot> {
     let dump = dump();
-    let f = if src.extension().is_some_and(|e| e == "ring") {
-        ring::Ring::new(src).latest()
+    let ring_path = if src.extension().is_some_and(|e| e == "ring") {
+        Some(src.to_path_buf())
     } else if src == Path::new("ring") || src.file_name().is_some_and(|n| n == "framebuffer.bgra") {
-        ring::latest_frame(&ring::default_path(), &dump)
+        Some(ring::default_path())
     } else {
         None
+    };
+    let mut seq0 = None;
+    let f = match (&ring_path, fresh) {
+        (Some(p), Some(t)) => {
+            let mut r = ring::Ring::new(p);
+            let s0 = r.seq();
+            seq0 = Some(s0);
+            r.latest_since(s0, t)
+        }
+        _ => None,
+    };
+    let f = match f {
+        Some(f) => Some(f),
+        None if src.extension().is_some_and(|e| e == "ring") => ring::Ring::new(src).latest(),
+        None if ring_path.is_some() => ring::latest_frame(&ring::default_path(), &dump),
+        None => None,
     };
     let f = match f {
         Some(f) => f,
@@ -45,5 +77,6 @@ pub fn write(src: &Path, dst: &Path, div: u32, rot: u32) -> Result<String> {
     std::fs::write(dst, f.png_reduced(rot, div)?).with_context(|| format!("fb2png: {}", dst.display()))?;
     let (ow, oh) = (f.w.div_ceil(div), f.h.div_ceil(div));
     let (ow, oh) = if rot % 180 == 90 { (oh, ow) } else { (ow, oh) };
-    Ok(format!("frame {}: {}x{} stride {} (tight {tight}) -> {} ({ow}x{oh})", f.seq, f.w, f.h, f.stride, dst.display()))
+    let line = format!("frame {}: {}x{} stride {} (tight {tight}) -> {} ({ow}x{oh})", f.seq, f.w, f.h, f.stride, dst.display());
+    Ok(Shot { line, seq: f.seq, t_ns: f.t_ns, w: ow, h: oh, fresh: seq0.map(|s0| f.t_ns != 0 && f.seq > s0) })
 }

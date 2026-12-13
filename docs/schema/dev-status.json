@@ -67,7 +67,7 @@
           "type": "string"
         },
         "id": {
-          "description": "swift, xtool, packages, sdk, tools, sysroot, device, cocoapods, rust, swiftbuild, carthage, xcodegen, tuist,\nlldb, xcresulttool",
+          "description": "swift, xtool, packages, sdk, tools, sysroot, device, cocoapods, rust, swiftbuild, metal, carthage, xcodegen,\ntuist, lldb, xcresulttool",
           "type": "string"
         },
         "state": {

@@ -11,7 +11,7 @@
   so in the change, explain why, and find the Linux path before adding a Mac dependency.
 - What is not built here and why (docs/LINUX-BUILD.md has the full audit):
   - Apple's own pieces are downloaded on Linux, never copied from a Mac: runtimes (`x86sim runtime fetch`) and the Metal
-    toolchain (`build/metal-toolchain.py`) without an Apple ID; XCTest's frameworks and the device SDK come from
+    toolchain (`x86sim dev setup metal`) without an Apple ID; XCTest's frameworks and the device SDK come from
     Xcode.xip (a free Apple ID), unpacked on Linux by `x86sim dev setup sdk --xip`. Apple publishes no XCTest without one.
   - The FoundationModels relay (`X86SIM_FM_RELAY`, off by default) is a runtime service, not a build: Apple's on-device
     model runs only on a Mac with Apple Intelligence, so the relay forwards the guest's requests there.
@@ -27,7 +27,9 @@
   - What the phones run of CoreSimulator's own in-device parts (SimulatorHID, CoreSimulatorBridge, ...) is Apple's, from
     each user's Xcode.xip (core `applesim.rs`, run by `account download-xcode` / `dev setup sdk --xip`,
     into ~/.local/share/x86sim/applesim), never committed; x86Sim's code only talks to them (`host/indigohid`). Without
-    it a phone has no input.
+    it a phone falls back to x86Sim's own SimulatorHID (`host/simhid`, built here), chosen at each boot (core
+    `applesim::hid`, `X86SIM_HID=auto|apple|own|0`), and simctl's app commands to x86Sim's own in-device code
+    (`host/openurl/own.m`) in place of Apple's CoreSimulatorBridge (`applesim::bridge`, `X86SIM_BRIDGE=auto|apple|own|0`).
 
 ## Stopping processes
 

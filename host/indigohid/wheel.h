@@ -1,5 +1,5 @@
 // x86Sim: the mouse wheel / touchpad scroll of every viewer (the launcher, the browser view, simview), one gesture
-// here so they all scroll alike. host/indigohid/indigohid.c includes it (its "wheel" command and a timer thread);
+// here so they all scroll alike. host/indigohid/indigohid.c and host/simhid/simhid.m include it (its "wheel" command and a timer thread);
 // tests/cli/test_simwheel.py builds it on Linux with tests/cli/simwheel_harness.c and checks what it sends.
 //
 // The viewer sends what the host gave it:

@@ -1,6 +1,8 @@
 //! Setup: the steps to a first device. 1 this computer (checks), 2 Darling (one pkexec install, AppImage), 3 iOS
 //! (download, or a runtime folder already on disk), 4 pre-translate (starts on its own once 2 and 3 are done),
-//! 5 the first device, 6 the app menu entry (AppImage, optional).
+//! 5 Apple's simulator parts (optional: phones have input and app commands without them, x86Sim's own; from Xcode
+//! they give Apple's own SimulatorHID and CoreSimulatorBridge: Develop's Download Xcode, or a file already on this
+//! machine; issue #312), 6 the first device, 7 the app menu entry (AppImage, optional).
 use crate::api::{self, Fetch};
 use crate::fmt;
 use crate::pages::{dialogs, versions};
@@ -33,6 +35,7 @@ pub fn Setup() -> Element {
     let data = use_poll::<Value>(|| Some("/api/hub/setup".into()), 2000);
     let mut checking = use_signal(|| false);
     let mut path = use_signal(String::new);
+    let mut xpath = use_signal(String::new);
     let mut desk_msg = use_signal(String::new);
     let mut started = use_signal(|| false);
     let post = move |what: &'static str, body: Value| async move {
@@ -65,6 +68,8 @@ pub fn Setup() -> Element {
     let aot_detail = if aot["built"] == true { "Done".to_string() } else if aot["building"] == true {
         match (progress["chunks_done"].as_u64(), progress["chunks_total"].as_u64()) { (Some(d), Some(t)) if t > 0 => format!("{d} of {t} parts"), _ => "Getting ready…".into() }
     } else if let Some(m) = aot["message"].as_str().filter(|m| !m.is_empty()) { format!("Stopped: {m}") } else { "Waiting for iOS".into() };
+    let ap = v["applesim"].clone();
+    let parts_ok = ap["ok"] == true;
     let desktop = v["desktop"].clone();
     let local = h.hub.read().as_ref().is_some_and(|s| s.local);
     rsx! {
@@ -130,14 +135,30 @@ pub fn Setup() -> Element {
                         else { rsx! {} })
                 }
             }
-            Step { n: 5, title: "Your first device", done: devices > 0,
+            Step { n: 5, title: "Apple's simulator parts (optional)", done: parts_ok,
+                Row { icon: "hand", title: "Apple's simulator parts", tip: "Apple's own SimulatorHID and CoreSimulatorBridge, from Xcode. Without them devices use x86Sim's own (touches, keys, buttons, install, launch and the like work)",
+                    detail: if parts_ok { format!("Ready · {}", ap["detail"].as_str().unwrap_or("")) } else { "x86Sim's own input · From Xcode · free Apple ID".into() },
+                    trailing: (if ap["taking"] == true { rsx! { Busy { text: "Taking…" } } } else if !parts_ok { rsx! {
+                        Tip { text: "Xcode from Apple, then its parts · signs in first when needed", button { class: "btn", r#type: "button", onclick: move |_| go(crate::Route::Develop {}), Icon { name: "download" } "Download Xcode" } }
+                    } } else { rsx! {} }),
+                    below: (if ap["taking"] == true { rsx! { span { class: "text-xs text-zinc-600 dark:text-zinc-400", "{ap[\"line\"].as_str().unwrap_or(\"\")}" } } }
+                        else if !parts_ok { rsx! {
+                            form { class: "flex flex-wrap items-center gap-2", onsubmit: move |e| { e.prevent_default(); if local { let p = xpath(); spawn(async move { post("applesim", json!({"path": p})).await; }); } },
+                                input { class: "input sm min-w-0 flex-1", "aria-label": "Xcode file", autocomplete: "off", spellcheck: "false", placeholder: "/path/to/Xcode.xip, Xcode.app or XcodeSystemResources.pkg", value: "{xpath}", oninput: move |e| xpath.set(e.value()) }
+                                Tip { text: if local { "An Xcode already on this machine, instead of downloading" } else { "This machine's browser only" }, button { class: "btn outline sm", r#type: "submit", disabled: xpath().trim().is_empty(), "aria-disabled": "{!local}", "Use this file" } }
+                            }
+                            if let Some(e) = ap["error"].as_str() { ErrorLine { text: format!("Didn't take them: {e}") } }
+                        } } else { rsx! {} })
+                }
+            }
+            Step { n: 6, title: "Your first device", done: devices > 0,
                 Row { icon: "smartphone", title: "Device", detail: if devices > 0 { format!("{} made", fmt::plural(devices, "device")) } else { "None yet".into() },
                     trailing: (if devices > 0 { rsx! { button { class: "btn", r#type: "button", onclick: move |_| { spawn(async move { if post("done", json!({})).await { go(crate::Route::Devices {}) } }); }, Icon { name: "layout-grid" } "Go to devices" } } }
                         else { rsx! { Tip { text: if present.is_none() || !ready { "Steps 2 and 3 first" } else { "" }, button { class: "btn", r#type: "button", "aria-haspopup": "dialog", disabled: present.is_none() || !ready, onclick: move |_| dialogs::open("add", None), Icon { name: "plus" } "Add device" } } } })
                 }
             }
             if desktop.is_object() {
-                Step { n: 6, title: "In the app menu (optional)", done: desktop["state"] == "installed",
+                Step { n: 7, title: "In the app menu (optional)", done: desktop["state"] == "installed",
                     Row { icon: "app-window", title: "App menu", tip: desktop["path"].as_str().unwrap_or("").to_string(),
                         detail: match desktop["state"].as_str() { Some("installed") => "Added", Some("foreign") => "Another entry is there", _ => "Not added" },
                         trailing: (match desktop["state"].as_str() {

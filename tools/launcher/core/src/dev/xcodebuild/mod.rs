@@ -694,11 +694,11 @@ fn xcode_xctestruns(x: &Ctx, xctestrun: Option<PathBuf>) -> Result<Option<PathBu
     let current = a.opt("-testPlan").map(String::from).or_else(|| plans.iter().find(|p| p.1).map(|p| p.0.clone()));
     let defaults: Vec<&String> = plans.iter().filter(|p| p.1).map(|p| &p.0).collect();
     let deps = xctestrun::built_products(&root);
-    // the installed toolchains Xcode lists for each product: its own and the Metal toolchain (x86Sim's sdks/metal-*,
-    // fetched from Apple: the same identifier): build/metal-toolchain.py's sdks/metal-<build>/, or an older install's
+    // the installed toolchains Xcode lists for each product: its own and the Metal toolchain (fetched from Apple: the
+    // same identifier): `x86sim dev setup metal`'s (setup/metal.rs installed()), or an older install's
     // sdks/metal-toolchain-<build>/root/Metal.xctoolchain/
     let root_dir = crate::aot::repo_root();
-    let mut metal = args::glob(root_dir.join("sdks/metal-*/ToolchainInfo.plist"));
+    let mut metal: Vec<PathBuf> = crate::dev::setup::metal::installed().map(|d| d.join("ToolchainInfo.plist")).filter(|p| p.is_file()).into_iter().collect();
     if metal.is_empty() {
         metal = args::glob(root_dir.join("sdks/metal-toolchain-*/root/Metal.xctoolchain/ToolchainInfo.plist"));
     }

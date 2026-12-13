@@ -20,8 +20,10 @@ Toolchain (Swift, xtool, the iOS SDK; nothing needs root)
                        with the Apple Account sign-in, then the SDK from it: x86sim account download-xcode),
                        cocoapods (a pinned user-local Ruby and CocoaPods for React
                        Native / Expo apps and Flutter plugins with a Podfile, about 70 MB), swiftbuild (Apple's Swift
-                       Build for Xcode projects and xcodebuild, about 220 MB), carthage (Carthage built here from
-                       source, for apps with a Cartfile), xcodegen (XcodeGen, for a project.yml), tuist (Tuist's
+                       Build for Xcode projects and xcodebuild, about 220 MB), metal [BUILD] (Apple's Metal shader
+                       compiler and metallib linker for .metal shaders, run under Darling: about 840 MB from Apple, no
+                       Apple ID, resumed when interrupted; BUILD: an Apple build id, default 27B47), carthage (Carthage
+                       built here from source, for apps with a Cartfile), xcodegen (XcodeGen, for a project.yml), tuist (Tuist's
                        ProjectDescription for Linux, for a Tuist Project.swift; needs xcodegen), rust (the iOS targets
                        for rustup), dotnet (.NET for iOS: its own SDK, the iOS workload, about 1.5 GB), flutter
                        (Flutter's iOS gen_snapshot built for Linux from the Dart SDK, about 7 GB: Flutter apps).
@@ -153,7 +155,7 @@ enum Cmd {
 struct Setup {
     #[arg(default_value = "all", value_parser = clap::builder::PossibleValuesParser::new(setup::job::STEPS.iter().copied()))]
     step: String,
-    /// xcode: the Xcode version
+    /// xcode: the Xcode version; metal: the Metal toolchain's build
     version: Option<String>,
     #[arg(long, value_parser = ["full", "no-xcode"])]
     mode: Option<String>,
@@ -451,6 +453,7 @@ fn setup(o: Setup, raw: &[String]) -> anyhow::Result<i32> {
         "lldb" => dev::setup_lldb(&mut say)?,
         "cocoapods" => setup::pods::install(&mut say)?,
         "swiftbuild" => setup::swiftbuild::install(&mut say)?,
+        "metal" => setup::metal::install(o.version.as_deref(), &mut say)?,
         "rust" => setup::rust::install(&mut say)?,
         "dotnet" => setup::dotnet::install(&mut say)?,
         "flutter" => setup::flutter::install(&mut say)?,

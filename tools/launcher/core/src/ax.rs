@@ -1857,7 +1857,7 @@ pub fn tap(inst: &Instance, target: &str, hold_ms: u64, after: After) -> Result<
             (x, y, e.brief(), Some(snap), sp)
         }
     };
-    anyhow::ensure!(simhid_up(inst), "{}: its touch input (host/indigohid) does not answer (is the device still starting?)", inst.name);
+    anyhow::ensure!(simhid_up(inst), "{}: its touch input (simhid.sock) does not answer (is the device still starting?)", inst.name);
     touch_at(inst, sp, x, y, hold_ms);
     let verb = if hold_ms >= 500 { "long-pressed" } else { "tapped" };
     let mut did = format!("{verb} {what} at ({x:.0},{y:.0})");
@@ -2445,7 +2445,7 @@ pub fn pinch(inst: &Instance, center: Option<&str>, at: Option<(f64, f64)>, (r1,
             anyhow::ensure!((0.0..=w).contains(&x) && (0.0..=h).contains(&y), "a finger at ({x:.0},{y:.0}) would be off the screen ({w:.0}x{h:.0} points): a smaller radius or another center");
         }
     }
-    anyhow::ensure!(simhid_up(inst), "{}: its touch input (host/indigohid) does not answer (is the device still starting?)", inst.name);
+    anyhow::ensure!(simhid_up(inst), "{}: its touch input (simhid.sock) does not answer (is the device still starting?)", inst.name);
     let mut hd = hid_for(inst, sp);
     let n = (ms.max(50) / 16).clamp(4, 200);
     // the fingers rest a moment before they lift, so the gesture ends without a fling
@@ -2719,7 +2719,7 @@ pub fn set_locked(inst: &Instance, want: bool) -> Result<Vec<String>> {
 /// Opens a URL as `simctl openurl` (host/openurl's queue file in the device)
 pub fn open_url(inst: &Instance, url: &str, after: After) -> Result<Outcome> {
     let before = last(inst);
-    crate::openurl::enqueue(&inst.dir.join("data"), url)?;
+    crate::simctl::open_url(&crate::simctl::Dev::of(inst), url)?;
     if after != After::None {
         // web pages open in Safari; other schemes in whichever app claims them (the front changes, or not at all)
         let l = url.to_lowercase();
@@ -2780,8 +2780,13 @@ pub fn screenshot(inst: &Instance, div: u32) -> Result<(Vec<u8>, u32, u32)> {
 /// The newest frame upright as RGB, scaled down by `div`, of a part of the screen when `r` = [x, y, width, height] in
 /// points (clipped to the screen): (pixels, width, height)
 pub fn screenshot_rgb(inst: &Instance, div: u32, r: Option<[f64; 4]>) -> Result<(Vec<u8>, usize, usize)> {
+    screenshot_rgb_of(inst, &newest_frame(inst, None)?, div, r)
+}
+
+/// [`screenshot_rgb`] of the frame `f` (from [`newest_frame`])
+pub fn screenshot_rgb_of(inst: &Instance, f: &crate::ring::Frame, div: u32, r: Option<[f64; 4]>) -> Result<(Vec<u8>, usize, usize)> {
     let sp = front_space(inst);
-    let (rgb, ow, oh, _) = upright_frame(inst, sp.rot, div)?;
+    let (rgb, ow, oh, _) = upright_of(inst, f, sp.rot, div)?;
     let Some(r) = r else { return Ok((rgb, ow, oh)) };
     // pixels per point of this picture
     let k = if sp.size.0 > 0.0 { ow as f64 / sp.size.0 } else { 1.0 };
@@ -2816,8 +2821,22 @@ pub fn png_rgb(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
 /// The newest frame as RGB, upright for an interface turned `rot` (a Space's), scaled down by `div`: (pixels, width,
 /// height, the frame's sequence number)
 pub fn upright_frame(inst: &Instance, rot: u32, div: u32) -> Result<(Vec<u8>, usize, usize, u64)> {
+    upright_of(inst, &newest_frame(inst, None)?, rot, div)
+}
+
+/// The newest frame of the screen in use; `since` = (a [`frame_seq`] taken when the frame was asked for, a timeout):
+/// if none was published after it yet, waits up to the timeout for one (Ring::latest_since; the frame's seq tells)
+pub fn newest_frame(inst: &Instance, since: Option<(u64, Duration)>) -> Result<crate::ring::Frame> {
     let mut ring = Ring::new(&screen_ring(inst));
-    let f = ring.latest().ok_or_else(|| anyhow!("{}: no frame (is the device running?)", inst.name))?;
+    let f = match since {
+        Some((seq0, t)) => ring.latest_since(seq0, t),
+        None => ring.latest(),
+    };
+    f.ok_or_else(|| anyhow!("{}: no frame (is the device running?)", inst.name))
+}
+
+/// `f` as RGB, upright for an interface turned `rot`, scaled down by `div` (upright_frame)
+pub fn upright_of(inst: &Instance, f: &crate::ring::Frame, rot: u32, div: u32) -> Result<(Vec<u8>, usize, usize, u64)> {
     let rot = (panel(inst).0.map(|p| p.1).unwrap_or(0) + rot) % 360;
     let div = div.max(1) as usize;
     let (w, h, s) = (f.w as usize, f.h as usize, f.stride as usize);

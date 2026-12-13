@@ -49,13 +49,23 @@ pub fn runtime_unsupported(runtime_root: &Path) -> Vec<String> {
 
 fn profile_models(runtime_root: &Path, key: &[u8]) -> Vec<String> {
     let Some(profile) = std::fs::canonicalize(runtime_root).ok().and_then(|r| r.parent().map(|p| p.join("profile.plist"))) else { return vec![] };
-    let Ok(b) = std::fs::read(profile) else { return vec![] };
-    if !b.windows(key.len()).any(|w| w == key) {
-        return vec![];
+    // #308: every device list reads each device's runtime profile (the hub: several lists a second with a page open);
+    // kept per file while its size and time stay
+    type Seen = HashMap<(PathBuf, Vec<u8>), (Option<std::time::SystemTime>, u64, Vec<String>)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let Ok(md) = std::fs::metadata(&profile) else { return vec![] };
+    let stamp = (md.modified().ok(), md.len());
+    let k = (profile, key.to_vec());
+    if let Some((t, n, v)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&k) {
+        if (*t, *n) == stamp {
+            return v.clone();
+        }
     }
-    let mut out = plist_model_ids(&b);
+    let Ok(b) = std::fs::read(&k.0) else { return vec![] };
+    let mut out = if b.windows(key.len()).any(|w| w == key) { plist_model_ids(&b) } else { vec![] };
     out.sort();
     out.dedup();
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(k, (stamp.0, stamp.1, out.clone()));
     out
 }
 

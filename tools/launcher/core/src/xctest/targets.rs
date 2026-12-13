@@ -33,6 +33,10 @@ impl Spec {
         self.d.get(k).and_then(Value::as_boolean).unwrap_or(false)
     }
 
+    pub fn opt_flag(&self, k: &str) -> Option<bool> {
+        self.d.get(k).and_then(Value::as_boolean)
+    }
+
     pub fn strs(&self, k: &str) -> Vec<String> {
         self.d.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_string().map(String::from)).collect()
     }
@@ -95,6 +99,13 @@ pub fn load_xctestrun(path: &Path, products: Option<&Path>) -> Result<(PathBuf, 
         for c in d.get("TestConfigurations").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_dictionary) {
             for t in c.get("TestTargets").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_dictionary) {
                 let mut s = Spec { d: t.clone(), ..Default::default() };
+                for k in ["InProcessParallelizationEnabled", "inProcessParallelizationEnabled"] {
+                    if !s.d.contains_key(k) {
+                        if let Some(v) = c.get(k) {
+                            s.d.insert(k.into(), v.clone());
+                        }
+                    }
+                }
                 s.name = s.s("BlueprintName").or(s.s("ProductModuleName")).unwrap_or_default();
                 // (a test plan's configuration; one without a plan names its only one as it likes: Xcode's run is then
                 // "Test Scheme Action")

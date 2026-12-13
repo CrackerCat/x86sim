@@ -105,6 +105,7 @@ pub fn SidePanels() -> Element {
                 if platform == "ios" { Features {} }
                 Gpu {}
                 Simulate {}
+                if platform == "ios" || platform == "watchos" { Location {} }
                 crate::pages::limits::DeviceLimits {}
                 if owner { Advanced { phone: phone.clone() } }
                 if !link_one && phone.as_ref().is_some_and(|p| p.pairable) { PairFold { phone: phone.clone().unwrap_or_default() } }
@@ -1026,6 +1027,81 @@ fn Simulate() -> Element {
                 SwRow { label: "Connect Hardware Keyboard", for_id: "sim-hwkb", tip: "Off: the on-screen keyboard shows on every text field", Switch { id: "sim-hwkb", checked: sv["hw_keyboard"] == true, disabled: !idle, onchange: move |on: bool| set(json!({"hw_keyboard": on}), format!("Hardware keyboard {}", if on { "connected" } else { "disconnected" })) } }
                 div { class: "flex flex-wrap gap-1.5",
                     Tip { text: "Needs a focused text field", button { class: "btn outline xs", r#type: "button", disabled: !running, onclick: move |_| if let Some(e) = v.engine.peek().clone() { e.send(json!({"t": "sys", "a": "soft_keyboard"})) }, "Toggle Software Keyboard" } }
+                }
+            }
+        }
+    }
+}
+
+// ---- Location: the simulated location (x86sim location: a place, a scenario, a route between places)
+fn loc_summary(c: &Value) -> String {
+    match c["kind"].as_str() {
+        Some("point") => format!("{:.4}, {:.4}", c["lat"].as_f64().unwrap_or(0.0), c["lon"].as_f64().unwrap_or(0.0)),
+        Some("scenario") => c["name"].as_str().unwrap_or("").to_string(),
+        Some("route") => format!("Route · {} places", c["points"].as_array().map_or(0, Vec::len)),
+        _ => String::new(),
+    }
+}
+
+#[component]
+fn Location() -> Element {
+    let v = view();
+    let mut open = use_signal(|| false);
+    let mut l = use_signal(|| Value::Null);
+    let mut busy = use_signal(|| false);
+    let mut place = use_signal(String::new);
+    let mut scenario = use_signal(String::new);
+    let mut route = use_signal(String::new);
+    let mut speed = use_signal(|| "20".to_string());
+    let (place_id, scen_id, route_id, speed_id) = (use_id("loc-place"), use_id("loc-scenario"), use_id("loc-route"), use_id("loc-speed"));
+    // read again when the device starts or stops (its scenarios, what is set)
+    use_effect(move || { let _live = v.running(); if open() { spawn(async move { match api::get_json(&api::phone_path(&v.id.peek(), "location")).await { Ok(x) => l.set(x), Err(e) => toast_err(e) } }); } });
+    let set = move |b: Value, said: String| { spawn(async move {
+        busy.set(true);
+        match api::post(&api::phone_path(&v.id.peek(), "location"), b).await { Ok(x) => { l.set(x); toast(said) } Err(e) => toast_err(format!("Couldn't set the location: {e}")) }
+        busy.set(false);
+    }); };
+    let lv = l();
+    let running = v.running() && lv["running"] == true;
+    let idle = running && !busy();
+    let now = loc_summary(&lv["current"]);
+    let scen: Vec<PickItem> = lv["scenarios"].as_array().cloned().unwrap_or_default().iter().filter_map(|n| n.as_str()).map(|n| PickItem::new(n, n)).collect();
+    let set_place = move || { let p = place().trim().to_string(); if !p.is_empty() { set(json!({"point": p}), "Location set".into()) } };
+    rsx! {
+        Fold { id: "location", title: "Location", summary: now.clone(), onopen: move |o| open.set(o),
+            if lv.is_null() { Busy { text: "Reading…" } } else {
+                if !running { Tip { text: "Start the device to set its location", class: "self-start text-xs muted", "Not running" } }
+                if !now.is_empty() { KV { k: "Now", v: now.clone() } }
+                Field { label: "Place", for_id: place_id.clone(), tip: "Latitude, longitude, or a Google Maps, Apple Maps or OpenStreetMap link with the place in it · Features › Location › Custom Location",
+                    div { class: "flex gap-1.5",
+                        input { id: "{place_id}", class: "input sm min-w-0 flex-1", placeholder: "30.0444, 31.2357", autocomplete: "off", value: "{place}", disabled: !idle,
+                            oninput: move |e| place.set(e.value()), onkeydown: move |e| if e.key() == Key::Enter { set_place() } }
+                        button { class: "btn xs", r#type: "button", "aria-label": "Set place", disabled: !idle || place().trim().is_empty(), onclick: move |_| set_place(), "Set" }
+                    }
+                }
+                if !scen.is_empty() {
+                    Field { label: "Scenario", for_id: scen_id.clone(), tip: "Apple's moving scenarios (Features › Location): a run, a bike ride, a freeway drive",
+                        div { class: "flex gap-1.5",
+                            Pick { id: scen_id.clone(), items: scen, value: scenario(), disabled: !idle, label: "Scenario", placeholder: "Pick one", class: "min-w-0 flex-1", onchange: move |n: String| scenario.set(n) }
+                            button { class: "btn xs", r#type: "button", "aria-label": "Run scenario", disabled: !idle || scenario().is_empty(), onclick: move |_| { let n = scenario(); set(json!({"scenario": n.clone()}), n) }, "Run" }
+                        }
+                    }
+                }
+                Field { label: "Route", for_id: route_id.clone(), tip: "Two or more places, one per line: the device moves along them at the speed below",
+                    textarea { id: "{route_id}", class: "input", rows: "3", placeholder: "30.0444, 31.2357\n30.0561, 31.2394", value: "{route}", disabled: !idle, oninput: move |e| route.set(e.value()) }
+                }
+                div { class: "flex flex-wrap items-end gap-1.5",
+                    Field { label: "Speed", for_id: speed_id.clone(), tip: "Metres per second: 1.4 walking, 5 cycling, 14 a city drive, 30 a highway",
+                        input { id: "{speed_id}", class: "input sm w-24", r#type: "number", min: "0.5", max: "1000", step: "0.5", inputmode: "decimal", value: "{speed}", disabled: !idle, oninput: move |e| speed.set(e.value()) }
+                    }
+                    button { class: "btn xs", r#type: "button", disabled: !idle || route().trim().lines().filter(|x| !x.trim().is_empty()).count() < 2,
+                        onclick: move |_| {
+                            // empty: the server's 20 m/s; not a number: sent as typed, so the server says what is wrong
+                            let sp = speed().trim().to_string();
+                            let sp = if sp.is_empty() { Value::Null } else { sp.parse::<f64>().map(Value::from).unwrap_or(Value::String(sp)) };
+                            set(json!({"route": route(), "speed": sp}), "Route started".into())
+                        }, "Start route" }
+                    button { class: "btn outline xs", r#type: "button", "aria-label": "Clear location", disabled: !idle, onclick: move |_| set(json!({"clear": true}), "Location cleared".into()), "Clear" }
                 }
             }
         }

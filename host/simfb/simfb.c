@@ -121,6 +121,10 @@ struct disp {
 	uint64_t vs_t0ns, vs_last_ns;
 	bool vs_armed;
 	uint64_t st_submits, st_superseded, st_watchdog, st_ready, st_wait_ns, st_wait_max_ns;
+	// GitHub #309: the present the watchdog copied before its GPU work was done (copied again once it is), and the
+	// id of the display's newest present (a newer one makes that copy moot)
+	struct waiting recopy;
+	uint64_t last_present;
 };
 static struct disp disps[MAX_DISPLAYS];
 static int ndisps;
@@ -491,6 +495,11 @@ static void ring_trim_tick(void) {   // on dump_q (the only writer of slots)
 		if (!D->ring || D->ring_trimmed || !D->ring_frames || now_ns() - D->ring_last_ns < ring_idle_ns) continue;
 		uint32_t latest = atomic_load(&D->ring->latest);
 		long r = 0;
+		// GitHub #309: a slot's record seq goes to 0 before its pages do, so a reader still on it (it read `latest`
+		// two publishes ago) finds it rewritten (its seq check after the read) instead of taking zeroed rows
+		for (uint32_t k = 0; k < RING_SLOTS; k++)
+			if (k != latest) atomic_store_explicit(&D->ring->slots[k].seq, 0, memory_order_relaxed);
+		atomic_thread_fence(memory_order_seq_cst);
 		for (uint32_t k = 0; k < RING_SLOTS; k++)
 			if (k != latest) r |= ring_madvise_remove((char*)D->ring + RING_HDR + k * D->ring_slot_bytes, D->ring_slot_bytes);
 		D->ring_trimmed = true;
@@ -779,15 +788,116 @@ static void present_fire_locked(struct disp* D, size_t i) {   // gpu_lock held: 
 static void present_fire_ready_locked(struct disp* D) {   // in order: the oldest first, stop at the first not ready
 	while (D->npresent && gpu_done_upto(D->present[0].target)) present_fire_locked(D, 0);
 }
+// GitHub #309: a present the watchdog copied with its GPU work still running is copied again once that work is done,
+// if it is still the display's newest present. The first copy may have read the surface before the GPU (mtlvk's
+// copy back from VRAM, at the end of the command buffer) wrote it, or while it did: the previous picture, or its top
+// rows (the copy runs top-down, slower than the GPU's) with the new frame below. A screen that then stands still
+// presents nothing more, so that copy stayed the ring's latest frame for every screenshot.
+static void recopy_ready_locked(struct disp* D) {   // gpu_lock held
+	if (!D->recopy.s || !gpu_done_upto(D->recopy.target)) return;
+	struct waiting r = D->recopy;
+	D->recopy.s = NULL; D->recopy.sc = NULL;
+	if (r.id != D->last_present) { CFRelease(r.s); CFRelease(r.sc); return; }   // a newer present is published instead
+	dispatch_async(dump_q, ^{
+		fprintf(stderr, "simfb: display %u: the GPU finished the present copied by the watchdog: copied again\n", D->id);
+		D->ring_pub_ns = 0;   // not held back (lazy_hold) as a frame changed too soon after the last
+		dump(r.sc, r.s, r.t0ns);
+		CFRelease(r.s); CFRelease(r.sc);
+	});
+}
 static void gpu_completed(uint64_t seq) {
 	pthread_mutex_lock(&gpu_lock);
 	for (size_t i = 0; i < gpu_noutstanding; i++)
 		if (gpu_outstanding[i] == seq) { gpu_outstanding[i] = gpu_outstanding[--gpu_noutstanding]; break; }
-	for (int i = 0; i < ndisps; i++) present_fire_ready_locked(&disps[i]);
+	for (int i = 0; i < ndisps; i++) { present_fire_ready_locked(&disps[i]); recopy_ready_locked(&disps[i]); }
 	pthread_cond_broadcast(&present_cond);
 	pthread_mutex_unlock(&gpu_lock);
 }
+// GitHub #309: implicit IOSurface sync from the committing side. A CPU reader's IOSurfaceLock waits while the
+// surface's count in host/iosurfaced's table is not 0 (see there); metalhostd counts a command buffer only once its
+// commit has come to it over MTLSimDriver's connection. backboardd does not wait for the command buffers that render
+// a screenshot (CARenderServerRenderDisplay: XCUIScreen's, UIKit's snapshots) and answers at once, so the reader in the
+// other process (testmanagerd) could lock the surface before metalhostd had counted anything: no wait, and the
+// picture read before or while the GPU wrote it (the surface's old content, or its top rows; a new surface is black).
+// So backboardd counts the surfaces its command buffers render to (the render passes' attachments, noted as the
+// encoders are made) from its own commit until their completion reaches it.
+#define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
+#define IOSURF_PENDING_N 65536
+static _Atomic uint32_t* surf_pending(void) {
+	static _Atomic uint32_t* table;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		int fd = open(IOSURF_PENDING_PATH, O_RDWR);
+		if (fd < 0) return;   // no iosurfaced table (or no Metal): nothing waits on it
+		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		close(fd);
+		if (m != MAP_FAILED) table = m;
+	});
+	return table;
+}
+static void surf_unpend(_Atomic uint32_t* c) {   // never below 0 (a table iosurfaced made anew since)
+	uint32_t v = atomic_load(c);
+	while (v && !atomic_compare_exchange_weak(c, &v, v - 1)) {}
+}
+static char rt_key;   // associated object of a command buffer: the IOSurface ids it renders to (uint32, a CFData)
+static IMP orig_render_enc, orig_prender_enc;
+static id msg0(id o, const char* sel) {   // nil for nil or an object without that method
+	SEL s = sel_registerName(sel);
+	return o && class_respondsToSelector(object_getClass(o), s) ? ((id (*)(id, SEL))objc_msgSend)(o, s) : nil;
+}
+static void rt_note_tex(CFMutableDataRef d, id tex) {
+	if (!tex) return;
+	IOSurfaceRef sf = (IOSurfaceRef)msg0(tex, "iosurface");
+	if (!sf) sf = (IOSurfaceRef)msg0(msg0(tex, "parentTexture"), "iosurface");   // a view of a surface's texture
+	if (!sf) return;
+	uint32_t sid = IOSurfaceGetID(sf);
+	const uint32_t* v = (const uint32_t*)CFDataGetBytePtr(d);
+	for (CFIndex i = 0, n = CFDataGetLength(d) / 4; i < n; i++) if (v[i] == sid) return;
+	CFDataAppendBytes(d, (const UInt8*)&sid, sizeof(sid));
+}
+static void rt_note(id cb, id pass) {
+	if (!pass || !surf_pending()) return;
+	CFMutableDataRef d = (CFMutableDataRef)objc_getAssociatedObject(cb, &rt_key);
+	if (!d) {
+		d = CFDataCreateMutable(NULL, 0);
+		objc_setAssociatedObject(cb, &rt_key, (id)d, OBJC_ASSOCIATION_RETAIN);
+		CFRelease(d);
+	}
+	id colors = msg0(pass, "colorAttachments");
+	for (unsigned long i = 0; colors && i < 8; i++) {
+		id a = ((id (*)(id, SEL, unsigned long))objc_msgSend)(colors, sel_registerName("objectAtIndexedSubscript:"), i);
+		rt_note_tex(d, msg0(a, "texture"));
+		rt_note_tex(d, msg0(a, "resolveTexture"));
+	}
+	const char* other[] = { "depthAttachment", "stencilAttachment" };
+	for (int k = 0; k < 2; k++) {
+		id a = msg0(pass, other[k]);
+		rt_note_tex(d, msg0(a, "texture"));
+		rt_note_tex(d, msg0(a, "resolveTexture"));
+	}
+}
+static id hooked_render_enc(id self, SEL cmd, id pass) {
+	rt_note(self, pass);
+	return ((id (*)(id, SEL, id))orig_render_enc)(self, cmd, pass);
+}
+static id hooked_prender_enc(id self, SEL cmd, id pass) {
+	rt_note(self, pass);
+	return ((id (*)(id, SEL, id))orig_prender_enc)(self, cmd, pass);
+}
 static void hooked_commit(id self, SEL cmd) {
+	_Atomic uint32_t* pend = surf_pending();
+	CFDataRef rt = pend ? (CFDataRef)objc_getAssociatedObject(self, &rt_key) : NULL;
+	if (rt && CFDataGetLength(rt) >= 4) {   // counted from now until the completion comes back
+		CFRetain(rt);
+		const uint32_t* v = (const uint32_t*)CFDataGetBytePtr(rt);
+		for (CFIndex i = 0, n = CFDataGetLength(rt) / 4; i < n; i++) atomic_fetch_add(&pend[v[i] % IOSURF_PENDING_N], 1);
+		void (^u)(id) = ^(id cb) {
+			const uint32_t* w = (const uint32_t*)CFDataGetBytePtr(rt);
+			for (CFIndex i = 0, n = CFDataGetLength(rt) / 4; i < n; i++) surf_unpend(&pend[w[i] % IOSURF_PENDING_N]);
+			CFRelease(rt);
+		};
+		((void (*)(id, SEL, void (^)(id)))objc_msgSend)(self, sel_registerName("addCompletedHandler:"), u);
+	}
 	pthread_mutex_lock(&gpu_lock);
 	uint64_t seq = ++gpu_commits;
 	if (gpu_noutstanding < sizeof(gpu_outstanding) / sizeof(gpu_outstanding[0])) gpu_outstanding[gpu_noutstanding++] = seq;
@@ -820,6 +930,22 @@ static void gpu_hook(void) {   // MTLSimDriver may load after us: retried at eve
 		}
 		fprintf(stderr, "simfb: presents wait for GPU completion of MTLSimCommandBuffers\n");
 	}
+	// the surfaces a command buffer renders to, for hooked_commit's counts (GitHub #309)
+	struct { const char* sel; IMP hook; IMP* orig; } enc[] = {
+		{ "renderCommandEncoderWithDescriptor:", (IMP)hooked_render_enc, &orig_render_enc },
+		{ "parallelRenderCommandEncoderWithDescriptor:", (IMP)hooked_prender_enc, &orig_prender_enc },
+	};
+	for (size_t k = 0; k < sizeof(enc) / sizeof(enc[0]); k++) {
+		SEL es = sel_registerName(enc[k].sel);
+		Method em = class_getInstanceMethod(c, es);
+		IMP ecur = em ? method_getImplementation(em) : NULL;
+		if (!ecur || ecur == enc[k].hook) continue;
+		*enc[k].orig = ecur;
+		if (!class_addMethod(c, es, enc[k].hook, method_getTypeEncoding(em))) {
+			IMP prev = method_setImplementation(class_getInstanceMethod(c, es), enc[k].hook);
+			if (prev != enc[k].hook) *enc[k].orig = prev;
+		}
+	}
 	pthread_mutex_unlock(&hook_lock);
 }
 // a present still waiting after 1 s (e.g. mtlvk died and completions never come) is copied anyway, with the older ones
@@ -829,6 +955,9 @@ static void present_watchdog(struct disp* D, uint64_t id) {
 		for (size_t i = 0; i < D->npresent; i++) {
 			if (D->present[i].id != id) continue;
 			fprintf(stderr, "simfb: present waited 1 s for the GPU (%zu command buffers outstanding), copying anyway\n", gpu_noutstanding);
+			if (D->recopy.s) { CFRelease(D->recopy.s); CFRelease(D->recopy.sc); }
+			D->recopy = D->present[i];
+			CFRetain(D->recopy.s); CFRetain(D->recopy.sc);
 			for (size_t k = 0; k <= i; k++) { D->st_watchdog++; present_fire_locked(D, 0); }
 			pthread_cond_broadcast(&present_cond);
 			break;
@@ -854,6 +983,7 @@ EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
 			D->npresent--;
 		}
 		uint64_t id = ++present_ids;
+		D->last_present = id;
 		present[D->npresent++] = (struct waiting){ sc, s, gpu_commits, id, now_ns() };
 		present_fire_ready_locked(D);
 		bool now = D->npresent == 0;

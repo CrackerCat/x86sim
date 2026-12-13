@@ -373,9 +373,25 @@ fn sim(c: &str, a: &[String], picked: bool) -> Result<Done> {
     Ok(Done::Code(0))
 }
 
-/// The device's newest frame as PNG (device pixels, DIV times smaller); prints the file
+/// The device's newest frame as PNG (device pixels, DIV times smaller); prints the file. --fresh[=MS]: waits up to MS
+/// (default 1000) for a frame published after the command started, if there is none yet; --json: prints the file, the
+/// frame's number and publish time (and with --fresh whether it came after the start) as JSON
 fn screenshot(a: &[String], ring_given: bool) -> Result<Done> {
     let stamp = || x86sim_core::capture::local_time(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())).replace(['-', ':'], "").replace(' ', "-");
+    let json = a.iter().any(|x| x == "--json");
+    let fresh = match a.iter().find_map(|x| x.strip_prefix("--fresh")) {
+        None => None,
+        Some("") => Some(1000),
+        Some(ms) => Some(ms.strip_prefix('=').and_then(|v| v.parse::<u64>().ok()).with_context(|| format!("screenshot: --fresh=MS, milliseconds: --fresh{ms}"))?),
+    };
+    // `--fresh 500`: the 500 would be taken as the divisor, with the default wait
+    if let Some(n) = a.iter().position(|x| x == "--fresh").and_then(|i| a.get(i + 1)).filter(|v| v.parse::<u64>().is_ok()) {
+        anyhow::bail!("screenshot: --fresh=MS takes its milliseconds after '=' (--fresh={n}); a number after a space is the divisor");
+    }
+    if let Some(x) = a.iter().find(|x| x.starts_with("--") && *x != "--json" && !x.starts_with("--fresh")) {
+        anyhow::bail!("screenshot: unknown option {x} (x86sim screenshot [OUT.png] [DIV] [--fresh[=MS]] [--json])");
+    }
+    let a: Vec<String> = a.iter().filter(|x| !x.starts_with("--")).cloned().collect();
     let out = a.first().cloned().unwrap_or_else(|| format!("./x86sim-{}.png", stamp()));
     let div = a.get(1).map_or(Ok(1), |d| d.parse().ok().filter(|n| *n >= 1).with_context(|| format!("screenshot: the divisor must be a whole number from 1: {d}")))?;
     // a two-screen phone open flat shows its inner panel: that one, upright as the hub shows it (unless the caller
@@ -385,8 +401,18 @@ fn screenshot(a: &[String], ring_given: bool) -> Result<Done> {
         Some(d) => (d.ring.clone(), d.rotation),
         None => ("ring".into(), 0),
     };
-    ctl::fb2png::write(&src, std::path::Path::new(&out), div, rot)?;
-    println!("{out}");
+    let shot = ctl::fb2png::shot(&src, std::path::Path::new(&out), div, rot, fresh.map(std::time::Duration::from_millis))?;
+    if json {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let mut v = serde_json::json!({"path": out, "width": shot.w, "height": shot.h, "seq": shot.seq, "time_ns": shot.t_ns,
+            "age_ms": (shot.t_ns != 0).then(|| now.saturating_sub(shot.t_ns) / 1_000_000)});
+        if let Some(f) = shot.fresh {
+            v["fresh"] = f.into();
+        }
+        println!("{v}");
+    } else {
+        println!("{out}");
+    }
     Ok(Done::Code(0))
 }
 

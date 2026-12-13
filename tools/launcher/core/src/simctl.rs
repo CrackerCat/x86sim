@@ -97,8 +97,9 @@ pub fn check(r: Value, what: &str) -> Result<Value> {
     Ok(r)
 }
 
-/// An answer of Apple's CoreSimulatorBridge (host/openurl bridge.m): its error as simctl prints it ("Simulator device
-/// failed to <verb> <bid>.", the failure reason, the Bridge's error underneath) with simctl's exit status
+/// An answer of Apple's CoreSimulatorBridge (host/openurl bridge.m) or x86Sim's own (own.m): its error as simctl
+/// prints it ("Simulator device failed to <verb> <bid>.", the failure reason, the Bridge's error underneath) with
+/// simctl's exit status
 pub fn check_bridge(r: Value, verb: &str, bid: Option<&str>) -> Result<Value> {
     let Some(e) = r.get("nserror").filter(|e| !ok(&r) && e.is_object()) else { return check(r, verb) };
     let dom = e["error_domain"].as_str().unwrap_or("?");
@@ -124,15 +125,20 @@ fn shell_crashed(r: &Value) -> Option<Option<u32>> {
     Some(e["description"].as_str().and_then(|d| d.split_once('(')?.1.split_once(')')?.0.rsplit(':').next()?.parse().ok()))
 }
 
+/// How long the host waits for a launch's answer: above the device side's own waits (Apple's Bridge: launch_app's 60 s;
+/// x86Sim's own: FrontBoard's open, up to 120 s on arm64), so a slow launch is not reported as no answer while the job
+/// is still busy with it
+pub const LAUNCH_WAIT: u64 = 130;
+
 /// A launch request (FBSOpenApplicationService through the Bridge). A SpringBoard that took it and exited before it
 /// was done (a language change relaunches it, as on Apple's simulator) fails it with FrontBoard's error 5: once the
 /// next SpringBoard answers, the request goes once more.
 pub fn request_launch(dev: &Dev, kw: Value) -> Result<Value> {
-    let r = request(dev, "launch", kw.clone(), 50)?;
+    let r = request(dev, "launch", kw.clone(), LAUNCH_WAIT)?;
     let Some(old) = shell_crashed(&r) else { return Ok(r) };
     let inst = crate::instance::load(&dev.dir);
     crate::liveness::wait_new_shell(&inst, old, Duration::from_secs(120)).context("x86sim launch: SpringBoard exited during the launch and did not come back")?;
-    request(dev, "launch", kw, 50)
+    request(dev, "launch", kw, LAUNCH_WAIT)
 }
 
 /// The installed app's record (Path, CFBundleExecutable, DataContainer, GroupContainers ...)
@@ -270,6 +276,28 @@ pub fn launch(dev: &Dev, l: &Launch) -> Result<i64> {
     Ok(pid)
 }
 
+/// Opens a URL as `simctl openurl` (in the app that claims its scheme; http/https: Safari) and waits for the device's
+/// answer: one it cannot open (no app for the scheme, LaunchServices refusing, no CoreSimulatorBridge with x86Sim's own
+/// off, ...) is an error, as simctl's "Simulator device failed to open <url>."
+pub fn open_url(dev: &Dev, url: &str) -> Result<()> {
+    // (x86Sim's own waits up to 120 s for FrontBoard on arm64; the Bridge's open_url up to 120 s)
+    let r = request(dev, "openurl", json!({"url": url}), 130)?;
+    // a phone booted before this x86Sim runs the older host/openurl, which has no "openurl" request: the URL goes as
+    // the line it took then (answered only in its log), as before
+    if older_helper(&r) {
+        return crate::openurl::enqueue(&dev.data(), url).with_context(|| format!("x86sim openurl {url}"));
+    }
+    if r["nserror"].is_object() {
+        return check_bridge(r, "open", Some(url)).map(|_| ());
+    }
+    check(r, "openurl").map(|_| ())
+}
+
+/// An answer of a host/openurl older than the request (booted before an update): "unknown cmd <cmd>"
+fn older_helper(r: &Value) -> bool {
+    !ok(r) && r["error"].as_str().is_some_and(|e| e.starts_with("unknown cmd"))
+}
+
 /// Stops a running app (simctl terminate)
 pub fn terminate(dev: &Dev, bid: &str) -> Result<()> {
     check_bridge(request(dev, "terminate", json!({"bundle": bid}), 60)?, "terminate", Some(bid)).map(|_| ())
@@ -317,7 +345,8 @@ pub fn push(dev: &Dev, bid: Option<&str>, payload: &Value) -> Result<String> {
     if !payload["aps"].is_object() {
         return Err(fail(2, "x86sim push: the payload has no \"aps\" dictionary"));
     }
-    check_bridge(request(dev, "push", json!({"bundle": bid, "payload": payload}), 60)?, "push", None)?;
+    // (a content-available payload launches the app in the background first: a launch's wait, then the notification's)
+    check_bridge(request(dev, "push", json!({"bundle": bid, "payload": payload}), LAUNCH_WAIT + 30)?, "push", None)?;
     Ok(format!("Notification sent to '{bid}'"))
 }
 
@@ -893,6 +922,47 @@ mod tests {
         let d = std::env::temp_dir().join(format!("simctl-test-{tag}-{}-{}", std::process::id(), rand_hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn open_url_falls_back_for_an_older_helper() {
+        assert!(older_helper(&json!({"ok": false, "error": "unknown cmd openurl"})));
+        assert!(!older_helper(&json!({"ok": false, "error": "no CoreSimulatorBridge (look up: 1102)"})));
+        assert!(!older_helper(&json!({"ok": true})));
+        // a device whose host/openurl is from before the "openurl" request (booted before an update): it answers
+        // "unknown cmd openurl", and the URL then goes as the plain line it took
+        let d = tmp("openurl-old");
+        std::fs::create_dir_all(d.join("data/tmp")).unwrap();
+        std::fs::create_dir_all(d.join("data/var/log")).unwrap();
+        let data = d.join("data");
+        let helper = {
+            let data = data.clone();
+            std::thread::spawn(move || {
+                let (q, log) = (crate::openurl::queue(&data), crate::openurl::log(&data));
+                let mut lines = vec![];
+                for _ in 0..500 {
+                    if let Ok(t) = std::fs::read_to_string(&q) {
+                        let _ = std::fs::remove_file(&q);
+                        for l in t.lines() {
+                            if let Some(rest) = l.strip_prefix("req ") {
+                                let rid = rest.split(' ').next().unwrap();
+                                std::fs::write(&log, format!("result {rid} {{\"ok\":false,\"error\":\"unknown cmd openurl\"}}\n")).unwrap();
+                            } else {
+                                lines.push(l.to_string());
+                            }
+                        }
+                        if !lines.is_empty() {
+                            return lines;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                lines
+            })
+        };
+        open_url(&Dev::new(&d), "https://example.com/x").unwrap();
+        assert_eq!(helper.join().unwrap(), vec!["https://example.com/x".to_string()]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

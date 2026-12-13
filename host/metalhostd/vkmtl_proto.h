@@ -11,7 +11,11 @@
 #include <stdint.h>
 
 #define VKMTL_SOCKET_DEFAULT "/tmp/x86sim-mtlvk.sock"
-#define VKMTL_VERSION 1
+// 2: the client reports what its command buffers reach without naming it (VKMTL_C_TOUCH) where mtlvk takes it;
+// mtlvk copies every mirror around each command buffer of a version 1 client
+#define VKMTL_VERSION 2
+// HELLO's reply ends with a u32 of these (an older mtlvk sends none): what it takes beyond version 1
+#define VKMTL_FEATURE_TOUCH 1u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 
@@ -19,7 +23,7 @@ enum {
 	VKMTL_REPLY = 0x80000000u,
 
 	// {u32 version, u32 pid} -> {u64 registryID, u64 recommendedMaxWorkingSetSize, u64 maxBufferLength,
-	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen]}
+	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen], u32 features (VKMTL_FEATURE_*)}
 	VKMTL_HELLO = 1,
 	// {u64 id, u64 length, u64 options, u64 fdOffset, u32 hasFd, u32 shared} + fd -> {i32 status, u32 copied, u64 gpuAddress}
 	// hasFd=0: mtlvk allocates. shared=0: the fd is a snapshot (contents copied from the fd once).
@@ -159,6 +163,11 @@ enum {
 	                                       //  u64 indirectBuffer, u64 indirectOffset}
 	VKMTL_C_RE_VIEWPORTS = 52,  // {u32 count, u32 pad, f64 viewport[count][6]}  (x, y, w, h, znear, zfar each; [[viewport_array_index]])
 	VKMTL_C_RE_SCISSORS = 53,   // {u32 count, u32 pad, u64 rect[count][4]}
+	// x86Sim: {u32 count, u32 pad, u64 ids[count]}: buffers and textures the command buffer's shaders may reach
+	// without a command naming them (an argument buffer's slots, a used heap's resources; vkmtl_reach.h), for mtlvk's
+	// mirrors. Anywhere in the command buffer (metalhostd sends it last); ids since deleted are ignored. Only sent
+	// where HELLO's reply offered VKMTL_FEATURE_TOUCH (an older mtlvk fails the command buffer on it).
+	VKMTL_C_TOUCH = 60,
 };
 
 // VKMTL_RPS_NEW

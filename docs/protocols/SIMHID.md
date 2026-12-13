@@ -1,6 +1,14 @@
 # simhid: touch, buttons, keyboard and the simulator's other inputs
 
-A phone's input runs through Apple's own `SimulatorHID.framework`, the one Xcode's simulators load, taken from the
+A phone's input runs through a `SimulatorHID.framework` in backboardd, chosen at every boot (core `applesim::hid`):
+Apple's own when the user has set up Apple's simulator parts from Xcode.xip (the preferred one, below), else x86Sim's
+own (`host/simhid`, the fallback: [x86Sim's own SimulatorHID](#x86sims-own-simulatorhid-the-fallback)), so a phone has
+touch, keys and buttons out of the box. `X86SIM_HID=auto` (default) | `apple` | `own` | `0` (no input) forces one. The
+boot log says which one a phone uses (`input: ...`). Ours is a drop-in for Apple's: both register at
+`IndigoHIDRegistrationPort` and take the same Indigo messages from `host/indigohid`, so everything on the host side
+(the `simhid.sock` protocol, the clients, `raw`, `ping`, the touch settle) is the same with either.
+
+Apple's own `SimulatorHID.framework` is the one Xcode's simulators load, taken from the
 user's Xcode.xip (core applesim.rs: CoreSimulator 1174.21's `Resources/Platforms/<platform>`, into
 `$XDG_DATA_HOME/x86sim/applesim`). backboardd loads it from `SIMULATOR_HID_SYSTEM_MANAGER`
 (SimulatorClient's `IndigoHIDSystemSpawnLoopback`); its `SimHIDSystem` adds the virtual HID services Apple's simulator
@@ -27,8 +35,81 @@ What is ours, and why:
   Apple's has none of, the hinge sensor (0xff0c/0x21) and locationd's CLAVPMonitor relay (0xff61/0x5b). No Mac runs a Duo
   runtime; the glue drives them with the darwin notifications `com.x86sim.hinge.report` / `.pose`.
 
-Without Apple's parts (no Xcode.xip set up) a phone boots with no input at all: the boot says so and the host check
-fails ("Apple's simulator parts"). Fix: `x86sim dev setup sdk --xip <Xcode.xip>` or `x86sim account download-xcode`.
+Without Apple's parts (no Xcode.xip set up) a phone runs x86Sim's own SimulatorHID; the host check says so as a
+warning ("Apple's simulator parts", optional). `x86sim dev setup sdk --xip <Xcode.xip>` or `x86sim account
+download-xcode` sets them up; the next boot of every phone uses Apple's, with no device re-created.
+
+## x86Sim's own SimulatorHID (the fallback)
+
+`host/simhid/simhid.m` builds `SimulatorHID.framework` (`build/mac-build-arm64-shims.sh simhid`, on Linux, one per
+platform: `host/simhid/arm64{,-tvos,-watchos,-xros}`), a drop-in for CoreSimulator's, written from what Apple's does at
+its boundaries (read from Apple's binaries of CoreSimulator 1174.21 for interoperability, none of their code):
+
+- backboardd creates its principal class `SimHIDSystem` with `-initUsingHIDService:error:` (backboardd's
+  `IOHIDEventSystemRef`). It adds Apple's virtual services for the platform (table below: identifiers
+  `com.apple.SimulatorHID.*`, the same properties, the same Indigo targets, registry IDs from Apple's base
+  0x0acefade00000000 in Apple's order), with a property table that answers `copyProperty` and keeps what backboardd
+  sets (`setProperty`), as Apple's `SimHIDVirtualServicePropertyProvider`.
+- It looks up `IndigoHIDRegistrationPort`, sends it a receive port of its own (bits COPY_SEND / MAKE_SEND, size 0x18,
+  as Apple's), and reads that port on a thread of its own, one message at a time. No such service: the init fails,
+  as Apple's (`NSPOSIXErrorDomain` ESRCH).
+- Each message becomes Apple's IOHIDEvent: the first payload's event, the others its children (each under the payload
+  its parent index names, -1 the top; a scroll child with event flag 0x10000 left out; a trackpad's frame under a
+  pointer event made of its pointer payload), the timestamp from ns into mach ticks when the payload says so, and goes
+  to the service of the first payload's target (types 1, 2, 6, 0xb, 0x11; 0x23 the game controller; tvOS: type 1 the
+  remote's motion), else to the event system's client. Service operations (type 0x7fff0001) create and remove
+  touchscreens, the mouse, the trackpad and (iOS) CarPlay's catch-all service; they are kept in
+  `$HOME/var/run/SimHIDDynamicServices.plist` for this boot (`SIMULATOR_BOOT_TIME`), so a restarted backboardd has them
+  again, as Apple's.
+- The rest as Apple's: a key with host keyboard type 0xcc..0xce calls GraphicsServices'
+  `GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType(1, 0, type - 0xcc)`; watchOS's gesture message goes to
+  WatchGestures' `-[WAGSimulatorServerInterface handleGestureType:]`; the Vision Pro's Dial service is there when
+  MobileGestalt says `DeviceIsMuseCapable`; while `com.apple.coredevice.dtuhidd.active` is set (Xcode's in-device
+  dtuhidd), the keyboard, buttons and built-in touchscreen are taken away until the host sends them an event.
+- An iPhone Duo (two integrated displays in `$SIMULATOR_CAPABILITIES`) also gets the hinge and the CLAVPMonitor relay
+  services of `host/indigohid/hinge.h`, the same as X86SimHinge adds beside Apple's.
+
+Log: `<data>/var/log/x86sim-simhid.log` (also backboardd's stderr).
+
+What is checked equal, offline (`python3 tests/simhid/test_simhid.py`): `simhidcmp`, a guest program run under Darling
+without a phone, loads a SimulatorHID.framework, takes its imports of the IOKit / bootstrap / GraphicsServices calls
+(its `__got` slots) and the darwin notifications it watches, registers it, sends it messages and records what reaches
+IOKit. Both frameworks get the same
+messages: tests/indigo's goldens (SimulatorKit's own bytes from a Mac) after the host's touchscreen, then
+`tests/simhid/cases.c` (every button code, every service operation followed by events for that service, digitizer
+radii / quality / collections / parents, the game controller's limits and NaN, timestamps with and without the ns
+flag, the other payload types, visionOS look and pinch and pose, the tvOS remote's motion, the Watch's crown and
+gesture). Apple's answers are in `tests/simhid/apple-{ios,tvos,watchos,xros}.txt` (`--refresh` records them again
+from the user's Apple parts; the tvOS, watchOS and visionOS frameworks run in the iOS runtime with their Mach-O
+platform set to the iOS simulator, as ours). Equal, on all four platforms (126 to 139 cases each): the services
+(order, registry IDs, every property), every event (type, every field, flags, phase, timestamp, children and their
+order), what goes to the event system's client, the GraphicsServices calls and the notifications watched.
+
+Where ours differs from Apple's, on purpose:
+- An event for a target Apple's has no service for (or a removed built-in touchscreen's) raises an
+  NSInternalInconsistencyException in Apple's, which ends backboardd ("Encountered HID event with unexpected target");
+  ours logs it and drops the event. `host/indigohid`'s touch settle keeps that from happening with either.
+- Malformed messages (only the host reaches the port, but backboardd must outlive them): Apple's reads lengths taken
+  from a message past its payload (a type 1 or 2 payload with an unknown value: that many bytes from +0x14; a look and
+  pinch hand's data length) and takes any parent index (a payload naming itself never returns from
+  IOHIDEventAppendEvent; one naming a later payload is appended to a freed event). Ours reads every payload from a
+  zeroed copy of 0xa0 bytes, clamps every length to it, and takes only an earlier payload's event as a parent (else the
+  top); a complex message is dropped. A remove operation takes the host's service away with every target it has
+  (Apple's keeps the built-in touchscreen's 0x32 on the removed service), and leaves the fixed services (keyboard,
+  buttons, gamepad, ...) alone. The dynamic services file is read value by value: a bad entry is left out (an
+  exception there would end backboardd at each restart). `tests/simhid` sends such messages to ours (`test_malformed_*`)
+  and checks that input still works after each.
+- The Siri Remote's motion service asks `com.apple.iphonesimulator.upstream` (CoreSimulator's, on a Mac) for the
+  properties it does not have and forwards what is set; there is no upstream here, so both answer nothing and set
+  nothing.
+
+Not checked by the harness: what backboardd and the apps make of the events, and behaviour over time inside
+backboardd (both handle a message as it comes, with no waits of their own). Those were checked on phones (iPhone 17 Pro
+and iPhone Duo, iOS 27.2, 2026-12-12), Apple's and ours booted in turn on the same phone: taps, scrolling, long press,
+pinch / rotation / tap recognizers, the back swipe, the home indicator, Control Center and Notification Center,
+typing with Shift and Cmd, key-to-screen latency (the first keys of a boot and after a minute idle), the volume and
+lock buttons, the App Switcher, orientation and the Duo's fold, half open, unfold and inner-screen touches: the same
+results with both.
 
 ## Indigo messages (CoreSimulator 1174.21, Xcode 27.2)
 
@@ -70,10 +151,10 @@ Socket: $SIMHID_SOCKET (default <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/simhid.so
 clients, one text command per line. A path too long for sun_path (104 bytes, Darling's /Volumes/SystemRoot included)
 is a symlink to <ring dir>/x86sim-simhid-<SIMULATOR_UDID>.sock (the frame ring's folder, else /run/user/<uid>);
 clients resolve it before connecting (Linux's own limit is 108):
-  ping                           readiness probe, answered at once with one line: "pong hid=1" once Apple's
-                                 SimulatorHID (in backboardd) has registered its port and the touch settle time has
-                                 passed, "pong hid=0" before. The boot watch, phones_list and the pool use it (core
-                                 health.rs)
+  ping                           readiness probe, answered at once with one line: "pong hid=1" once backboardd's
+                                 SimulatorHID (Apple's or x86Sim's own) has registered its port and the touch settle
+                                 time has passed, "pong hid=0" before. The boot watch, phones_list and the pool use it
+                                 (core health.rs)
 Touches are dropped (logged "touch dropped") while no SimulatorHID is registered and for SIMHID_TOUCH_SETTLE_MS
 (default 5000) after a registration: SimulatorHID files a touchscreen only once backboardd's display is up, and an
 event for a target it does not know yet is an uncaught exception that aborts backboardd ("Encountered HID event with
@@ -105,8 +186,8 @@ any client's message.
                                  Kept in <data>/hwkeyboard (connected | disconnected); a disconnect is applied again at
                                  the next boot (and 20 / 40 s later: backboardd attaches the keyboard as its service
                                  arrives). Apple's keyboard service is there from boot, as in Apple's simulator
-  kbidle <seconds> | kbsettle <ms>   accepted and ignored (our old on-demand keyboard's; Apple's stays attached;
-                                 the host no longer sends them)
+  kbidle <seconds> | kbsettle <ms>   accepted and ignored: the keyboard service is there from boot with either
+                                 SimulatorHID, as in Apple's simulator (an older x86Sim's own attached it on demand)
   button home|lock|volup|voldown down|up
   button menu|tv|playpause|side|siri|action|wallet|select|back|mute down|up
                                  Apple's usages per platform (Inputs 2 table below)
@@ -168,7 +249,8 @@ any client's message.
                                  a look with a short pinch, hover = a look only
   gaze <ox> <oy> <oz> <dx> <dy> <dz> [hands pinchL pinchR phaseL phaseR]
                                  Vision Pro: a gaze ray and the hands' pinch state as given
-  raw <hex>                      a message's bytes from offset 0x18, sent as they are (debugging: tests/indigo)
+  raw <hex>                      a message's bytes from offset 0x18, sent as they are (debugging: tests/indigo; either
+                                 SimulatorHID)
   gesture doubletap|wristflick|<n>
                                  Apple Watch hand gestures: IndigoHIDMessageForWatchGesture (Apple's watchOS
                                  SimulatorHID hands it to WatchGestures' -[WAGSimulatorServerInterface handleGestureType:];
@@ -207,6 +289,14 @@ SimulatorHID's own service map (SimHIDVirtualServiceManager):
 | PalomaPose / SelectionStream / Manipulator | 0xff00/0x72, 0x71, 0x6f | Built-In | all | Apple's; look and pinch to the Manipulator (302) |
 | Mouse (pointer capture) | 1/2 + 1/1 | not built in | iPad, on demand | Apple's, created at the first pointer command |
 | Trackpad ("Simulate Trackpad") | 0x0d/0xc + 0xff00/1, 0xff00/0xc, 1/1, 1/2, 0x0d/5 | not built in | iPad, on demand | Apple's ("trackpad on"); gestures not driven |
+
+The properties above are what a booted simulator lists, after backboardd set some of them (press counting); the ones a
+SimulatorHID gives its services, and their Indigo targets, are in `tests/simhid/apple-*.txt` (x86Sim's own gives the
+same). Targets per platform: iOS / visionOS gamepad 11..14, buttons 51, keyboard 100, proximity 60, PalomaPose /
+SelectionStream / Manipulator 300 / 301 / 302, Dial 200 (MobileGestalt `DeviceIsMuseCapable`); tvOS the remote's
+motion 20 / 23 / 26 / 29, buttons 21 / 24 / 27 / 30, touch surface 22 / 25 / 28 / 31, gamepad, keyboard, 300..302;
+watchOS buttons 51, crown 52, keyboard, 300..302; the host's touchscreens (0x40000000 | screen ID, the built-in one
+also 50 except on tvOS), trackpad 53, mouse 54.
 
 The buttons Apple's simulator presses (Indigo button sources -> usages, backboardd's names; the same table on every
 platform, what reacts differs):

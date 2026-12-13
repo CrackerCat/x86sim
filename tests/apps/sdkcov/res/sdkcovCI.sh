@@ -1,6 +1,6 @@
 #!/bin/bash
 # makes res/sdkcovCI-<platform>.metallib from res/sdkcovCI.metal on Linux: Apple's Metal toolchain under Darling
-# (build/linux-metal.sh through build/linux-bin/xcrun; build/metal-toolchain.py fetch installs it). Stitchable Core Image
+# (build/linux-metal.sh through build/linux-bin/xcrun; x86sim dev setup metal installs it). Stitchable Core Image
 # kernels (linked against CoreImage; -fcikernel is the older non-stitchable form and leaves these out), one library per
 # simulator platform. The library records its output name: k.metallib, as the libraries were first made.
 set -e

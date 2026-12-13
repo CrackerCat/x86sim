@@ -5,7 +5,7 @@ use clap::Parser;
 #[derive(Parser)]
 enum Cmd {
     /// Why the parts a phone of PLATFORM (ios, tvos, watchos, xros; default every part) needs are missing: printed,
-    /// exit 1; nothing and exit 0 when they are there (the boot: no input without SimulatorHID)
+    /// exit 1; nothing and exit 0 when they are there (the boot: Apple's SimulatorHID, else x86Sim's own)
     Problem { platform: Option<String> },
 }
 
