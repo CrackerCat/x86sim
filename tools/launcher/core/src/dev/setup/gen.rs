@@ -19,9 +19,13 @@ struct Tool {
 
 const TOOLS: &[Tool] = &[
     Tool { id: "carthage", title: "Carthage", marker: "carthage", needed_for: "apps with a Cartfile need it; built here from source, about 12 MB" },
-    Tool { id: "xcodegen", title: "XcodeGen", marker: "xcodegen", needed_for: "apps with a project.yml need it; built here from source, about 30 MB" },
+    // the default build settings too: without them a project.yml target gets no PRODUCT_NAME (see add_setting_presets)
+    Tool { id: "xcodegen", title: "XcodeGen", marker: XCODEGEN_PRESETS_MARKER, needed_for: "apps with a project.yml need it; built here from source, about 30 MB" },
     Tool { id: "tuist", title: "Tuist", marker: "lib/libProjectDescription.so", needed_for: "apps with a Tuist Project.swift need it (and XcodeGen); about 10 MB" },
 ];
+
+/// XcodeGen's default build settings, next to its binary
+const XCODEGEN_PRESETS_MARKER: &str = "SettingPresets/base.yml";
 
 /// The setup steps this module installs
 pub fn is_tool(id: &str) -> bool {
@@ -97,6 +101,18 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     sh(Command::new("cp").arg("-R").arg(from).arg(to))
 }
 
+/// XcodeGen reads its default build settings (SettingPresets/*.yml: base, Configs/debug, Platforms/iOS, Products/…)
+/// from next to its binary, or from its SwiftPM resource bundle. The bundle is copied only when it ends in .bundle,
+/// which is SwiftPM's name for it on macOS; on Linux it is XcodeGen_XcodeGenKit.resources, so the settings were missing:
+/// `xcodegen generate` printed `No "base" settings found`, a target without its own PRODUCT_NAME built as `.app`, and
+/// xcodebuild stopped at "Multiple commands produce '…/Debug-iphonesimulator/.app'" (exit 65). The folder from the
+/// sources goes next to the binary, which is the first place XcodeGen looks.
+fn add_setting_presets(src: &Path, to: &Path) -> Result<()> {
+    let presets = src.join("SettingPresets");
+    anyhow::ensure!(presets.join("base.yml").is_file(), "XcodeGen's sources have no SettingPresets/base.yml in {}", src.display());
+    copy(&presets, to)
+}
+
 /// `x86sim dev setup carthage|xcodegen|tuist`
 pub fn install(id: &str, say: &mut dyn FnMut(&str)) -> Result<i32> {
     anyhow::ensure!(is_tool(id), "unknown tool {id}");
@@ -106,6 +122,14 @@ pub fn install(id: &str, say: &mut dyn FnMut(&str)) -> Result<i32> {
     let name = format!("{id}-{}", p.version);
     let dest = root.join(&name);
     let marker = TOOLS.iter().find(|t| t.id == id).unwrap().marker;
+    if id == "xcodegen" && dest.join("xcodegen").exists() && !dest.join(marker).exists() {
+        // an install from before its default build settings were copied: add them, without building it again
+        let src = tempdir(&root, ".build")?;
+        let s = src.0.join("XcodeGen");
+        clone(id, &s, say)?;
+        say("== xcodegen: add its default build settings");
+        add_setting_presets(&s, &dest)?;
+    }
     if !dest.join(marker).exists() {
         which("swift").context("needs the Linux Swift toolchain: x86sim dev setup swift")?;
         std::fs::create_dir_all(&root)?;
@@ -136,6 +160,7 @@ pub fn install(id: &str, say: &mut dyn FnMut(&str)) -> Result<i32> {
                 let bin = swift_build(&s, &["--product", "xcodegen"], say)?;
                 std::fs::create_dir_all(&out)?;
                 std::fs::copy(bin.join("xcodegen"), out.join("xcodegen"))?;
+                add_setting_presets(&s, &out)?;
                 for e in std::fs::read_dir(&bin)?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("XcodeGen_") && e.file_name().to_string_lossy().ends_with(".bundle")) {
                     copy(&e.path(), &out)?;
                 }
@@ -187,3 +212,31 @@ let package = Package(
     targets: [.target(name: "ProjectDescription")]
 )
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default build settings come from XcodeGen's sources and go next to its binary, the first place it looks;
+    /// sources without them are refused rather than installed without them
+    #[test]
+    fn xcodegen_gets_its_default_build_settings() {
+        let d = crate::aot::scratch().join(format!("xcodegen-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (src, out) = (d.join("XcodeGen"), d.join("xcodegen-2.49.0"));
+        for (f, text) in [("base.yml", "ALWAYS_SEARCH_USER_PATHS: NO\n"), ("Products/application.yml", "PRODUCT_NAME: $(TARGET_NAME)\n")] {
+            let p = src.join("SettingPresets").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        std::fs::create_dir_all(&out).unwrap();
+        add_setting_presets(&src, &out).unwrap();
+        assert!(out.join(XCODEGEN_PRESETS_MARKER).is_file());
+        assert_eq!(std::fs::read_to_string(out.join("SettingPresets/Products/application.yml")).unwrap(), "PRODUCT_NAME: $(TARGET_NAME)\n");
+        // an install counts only with them: one without them is set up again (the settings added, no rebuild)
+        assert_eq!(TOOLS.iter().find(|t| t.id == "xcodegen").unwrap().marker, XCODEGEN_PRESETS_MARKER);
+        std::fs::remove_dir_all(src.join("SettingPresets")).unwrap();
+        assert!(add_setting_presets(&src, &d.join("other")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
