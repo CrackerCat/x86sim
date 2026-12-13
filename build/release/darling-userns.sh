@@ -22,8 +22,13 @@ holder() {
 # outlives app versions with the same Darling build (the updater installs new ones, AppRun keeps the newest two): its
 # link went on naming the version that started it, and once that one was removed every boot failed ("nsenter: failed
 # to execute /opt/x86sim/darling/bin/darling"). Same build id, same tree.
+# Phones started at the same time run this concurrently: `ln -sfn` removes the link and then makes it, so two of them
+# raced and the loser's ln failed ("Already exists", set -e: no container launcher, #376). As AppRun's relink: an
+# unchanged link is left alone, a changed one is replaced by renaming a new link over it (atomic).
 mkdir -p "$O/x86sim"
-ln -sfn "$TREE" "$O/x86sim/darling"
+if [ ! -L "$O/x86sim/darling" ] || [ "$(readlink "$O/x86sim/darling")" != "$TREE" ]; then
+	ln -sfn "$TREE" "$O/x86sim/darling.$$" && mv -Tf "$O/x86sim/darling.$$" "$O/x86sim/darling"
+fi
 if ! p=$(holder); then
 	: > "$O/x86sim/.holder-$ID"
 	rm -f "$PIDF"
