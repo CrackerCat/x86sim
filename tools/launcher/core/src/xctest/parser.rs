@@ -682,6 +682,26 @@ pub fn swift_testing_results(lines: &[&str]) -> Option<Vec<Test>> {
     )
 }
 
+/// A poll may receive a whole run's console or JSONL events in one read.
+/// Keep only its incomplete tail. Draining the front once per line used to
+/// move every later line for every earlier one (quadratic in the run size).
+pub(super) fn complete_lines<'a>(tail: &mut Vec<u8>, chunk: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let Some(end) = chunk.iter().rposition(|&c| c == b'\n') else {
+        tail.extend_from_slice(chunk);
+        return Cow::Borrowed(&[]);
+    };
+    let (lines, rest) = chunk.split_at(end + 1);
+    let complete = if tail.is_empty() {
+        Cow::Borrowed(lines)
+    } else {
+        tail.extend_from_slice(lines);
+        Cow::Owned(std::mem::take(tail))
+    };
+    tail.extend_from_slice(rest);
+    complete
+}
+
 /// Swift Testing's runs in a test process: how many started and ended, from libsimswt's event file read as it grows,
 /// else (no libsimswt, or before its first event) from its console lines ("Test run started." / "Test run with ...")
 pub struct SwtRuns {
@@ -724,10 +744,9 @@ impl SwtRuns {
             return;
         }
         self.pos += b.len() as u64;
-        self.buf.extend(b);
-        while let Some(k) = self.buf.iter().position(|c| *c == b'\n') {
-            let ln: Vec<u8> = self.buf.drain(..=k).collect();
-            let s = String::from_utf8_lossy(&ln);
+        let lines = complete_lines(&mut self.buf, &b);
+        for ln in lines.split_inclusive(|&c| c == b'\n') {
+            let s = String::from_utf8_lossy(ln);
             if !s.contains("\"runStarted\"") && !s.contains("\"runEnded\"") {
                 continue;
             }
@@ -1059,6 +1078,22 @@ pub fn ide_issues(events: &Path, tests: &mut [Test]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_lines_preserve_partial_utf8_crlf_blank_lines_and_order() {
+        let bytes = "start\r\n\n☀\nend\nunfinished".as_bytes();
+        for size in 1..=bytes.len() {
+            let (mut tail, mut seen) = (vec![], vec![]);
+            for chunk in bytes.chunks(size) {
+                let lines = complete_lines(&mut tail, chunk);
+                seen.extend(lines.split_inclusive(|&c| c == b'\n').map(<[u8]>::to_vec));
+            }
+            assert_eq!(seen, ["start\r\n", "\n", "☀\n", "end\n"].map(|s| s.as_bytes().to_vec()));
+            assert_eq!(tail, b"unfinished");
+        }
+        let bulk = b"event\n".repeat(50_000);
+        assert!(matches!(complete_lines(&mut vec![], &bulk), std::borrow::Cow::Borrowed(_)));
+    }
 
     fn feed(p: &mut Parser, ls: &[&str]) {
         for l in ls {
