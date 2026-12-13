@@ -19,8 +19,8 @@
 //!   queue's order; the first in line with none free gets a parked one, or has a member that is off booted for it.
 //! - Reset on release (in a background worker, `x86sim pool _reset`, so release returns at once; the phone is
 //!   "resetting" until the worker is done, and a take never gets it before): none | apps (uninstall the apps installed
-//!   during the lease: their data goes with them; then Home) | restart (a fresh boot) | erase (stop, re-clone from the
-//!   template, boot).
+//!   during the lease: their data goes with them, app_state's last exits start over; then Home) | restart (a fresh
+//!   boot) | erase (stop, re-clone from the template, boot).
 //! - Memory: `up N` boots phones one at a time and each only while MemAvailable stays above a reserve after the
 //!   measured cost of one phone (its processes' PSS plus its share of the GPU helper, re-measured from the pool's
 //!   running phones; 1500 MB until measured). systemd-oomd ends the whole user session when memory runs out, so a
@@ -1538,7 +1538,8 @@ fn reset_member(pool: &str, id: &str, mode: &str, apps_at_take: &[String], watch
     // the apps installed on a device during the lease go (it is running)
     let uninstall_new = |d: &Instance, before: &[String]| {
         let now_apps = installed_apps(&d.dir);
-        for a in now_apps.iter().filter(|a| !before.contains(a)) {
+        let gone: Vec<String> = now_apps.iter().filter(|a| !before.contains(a)).cloned().collect();
+        for a in &gone {
             match crate::apps::uninstall(d, a) {
                 Ok(_) => say(&format!("{}: uninstalled {a}", d.name)),
                 Err(e) => say(&format!("{}: uninstall {a}: {e:#}", d.name)),
@@ -1547,6 +1548,11 @@ fn reset_member(pool: &str, id: &str, mode: &str, apps_at_take: &[String], watch
         // VoiceOver a test turned on and left on (core axreset.rs; restart and erase clear it at boot)
         if let Err(e) = crate::axreset::clear(&d.dir) {
             say(&format!("{}: VoiceOver preferences: {e:#}", d.name));
+        }
+        // the lease's app exits stay in launchd's log of this boot: the next holder's app_state reads only later ones
+        // (restart and erase boot anew, with a new log)
+        if let Err(e) = crate::appstate::mark_exits(d, &gone) {
+            say(&format!("{}: app exits mark: {e:#}", d.name));
         }
         crate::hid::Hid::new(&d.sock).press_for("home", 100);
     };
