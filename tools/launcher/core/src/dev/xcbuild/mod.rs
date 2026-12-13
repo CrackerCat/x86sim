@@ -220,7 +220,8 @@ impl Build {
             dt_key,
             clang: path::join(&tc, "clang"),
             swiftc: path::join(&tc, "swiftc"),
-            ld: path::join(&bundle, "toolset/bin/ld64.lld"),
+            // x86Sim's wrapper of the bundle's ld64.lld (shims::ld64_xcbuild), the bundle's own when it can't be written
+            ld: super::tools::shim_path("xcbuild", "ld64.lld").map_or_else(|| path::join(&bundle, "toolset/bin/ld64.lld"), |p| p.to_string_lossy().into_owned()),
             bundle,
             platform_dir,
             ctx: vec![("sdk", format!("{}{sdk_version}", a.sdk)), ("arch", "arm64".into()), ("config", a.configuration.clone()), ("variant", "normal".into())],

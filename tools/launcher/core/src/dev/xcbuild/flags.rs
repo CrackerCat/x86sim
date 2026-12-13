@@ -283,7 +283,9 @@ impl Build {
         for r in s.list("LD_RUNPATH_SEARCH_PATHS") {
             f.extend(["-Xlinker".into(), "-rpath".into(), "-Xlinker".into(), r]);
         }
-        if s.yes("DEAD_CODE_STRIPPING", false) {
+        // on unless the project turns it off, as in Xcode: a project that does not set it still links with -dead_strip
+        // there (Xcode 27.1; tests/xctest-parity's golden build_tasks.json show it for XCTestDemo, which sets nothing)
+        if s.yes("DEAD_CODE_STRIPPING", true) {
             f.extend(["-Xlinker".into(), "-dead_strip".into()]);
         }
         if s.yes("APPLICATION_EXTENSION_API_ONLY", false) {

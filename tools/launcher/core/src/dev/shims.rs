@@ -628,6 +628,20 @@ pub fn llvm_swiftbuild(args: Vec<OsString>) -> Result<i32> {
     Err(e).with_context(|| real.display().to_string())
 }
 
+/// xcbuild's linker (`x86sim tool xcbuild` gives it to clang as -fuse-ld): the SDK bundle's ld64.lld, where a
+/// -dead_strip link lets duplicates from static libraries through as Apple's ld does (link_dead_strip), as Swift
+/// Build's links do. An Expo app with two prebuilt Rust libraries (each defines rust_eh_personality) links in Xcode
+/// and stopped here on "duplicate symbol: rust_eh_personality"
+pub fn ld64_xcbuild(args: Vec<OsString>) -> Result<i32> {
+    let real = bundle().join("toolset/bin/ld64.lld");
+    let a = strings(args);
+    if a.iter().any(|x| x == "-dead_strip") {
+        let arch = a.iter().position(|x| x == "-arch").and_then(|i| a.get(i + 1)).cloned().unwrap_or_else(|| "arm64".into());
+        return link_dead_strip(&real, a, &arch);
+    }
+    exec(real, &a)
+}
+
 /// The symbols lld reports defined twice, each with its definers ("a.o", "/x/libz.a(m.o)") in load order
 fn duplicates(stderr: &str) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = vec![];
