@@ -3,9 +3,10 @@
 #
 # The Metal Shading Language front end exists only in Apple's toolchain (AIR re-encoded by upstream LLVM is rejected
 # by Apple's MTLCompilerService). Since Xcode 26 that toolchain is a separate public download (a MobileAsset, no Apple
-# ID): build/metal-toolchain.py fetches it into sdks/metal-<build>/ (x86_64 slice), and this script runs its `metal` /
-# `metallib` in a Darling container of its own (X86SIM_METAL_DPREFIX, default $X86SIM_SCRATCH/metal-prefix), with
-# build/metal-shim.c's library inserted. Same output as on a Mac with the same toolchain build.
+# ID): `x86sim dev setup metal` (or build/metal-toolchain.py fetch, which runs it) installs it (x86_64 slice), and
+# `x86sim tool metal|metallib` runs its `metal` / `metallib` in a Darling container of its own (X86SIM_METAL_DPREFIX,
+# default $X86SIM_SCRATCH/metal-prefix), with build/metal-shim.c's library inserted. This script is that command for
+# this checkout's build (its x86sim, its sdks/), plus `inspect`. Same output as on a Mac with the same toolchain build.
 #
 # Usage (the arguments Xcode's tools take; `-sdk <sdk>` picks sdks/<Platform>.sdk as SDKROOT, as xcrun does):
 #   build/linux-metal.sh metal    -target air64-apple-ios26.5-simulator -c probe.metal -o probe.air
@@ -52,43 +53,24 @@ for path in sys.argv[1:]:
 PY
 }
 
-# run <tool> <args...>: the toolchain's tool in the Darling container, Linux paths seen through /Volumes/SystemRoot
+# run <tool> <args...>: x86sim's `tool metal|metallib` (core dev/setup/metal.rs: the toolchain's tool in a Darling
+# container, Linux paths seen through /Volumes/SystemRoot); -sdk picks this checkout's sdks/<Platform>.sdk, as xcrun does
 run() {
 	local tool=$1; shift
-	TC=$(python3 -I "$ROOT/build/metal-toolchain.py" path) || {
-		echo "linux-metal: no Metal toolchain in sdks/: build/metal-toolchain.py fetch (about 840 MB from Apple)" >&2; exit 1; }
-	X86SIM_ROOT=${X86SIM_ROOT:-$ROOT}; . "$ROOT/cli/lib/config.sh"
-	local V=/Volumes/SystemRoot args="" a sdkroot=${SDKROOT:-}
-	q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+	local x86sim=$ROOT/tools/launcher/target/release/x86sim
+	[ -x "$x86sim" ] || { echo "linux-metal: build the launcher first: cd tools/launcher && cargo build --release" >&2; exit 1; }
+	local a args=()
 	while (($#)); do
 		a=$1; shift
 		case $a in
-			-sdk) case $1 in iphonesimulator*) sdkroot=$ROOT/sdks/iPhoneSimulator.sdk ;;
-				appletvsimulator*) sdkroot=$ROOT/sdks/AppleTVSimulator.sdk ;; watchsimulator*) sdkroot=$ROOT/sdks/WatchSimulator.sdk ;;
-				xrsimulator*) sdkroot=$ROOT/sdks/XRSimulator.sdk ;; macosx*) sdkroot=$ROOT/sdks/MacOSX.sdk ;;
-				*) echo "linux-metal: unknown sdk $1" >&2; exit 2 ;; esac; shift; continue ;;
-			/*) a=$V$(realpath -m "$a") ;;
-			-I/*|-o/*|-F/*|-L/*) a=${a:0:2}$V$(realpath -m "${a:2}") ;;
+			-sdk) case $1 in iphonesimulator*) SDKROOT=$ROOT/sdks/iPhoneSimulator.sdk ;;
+				appletvsimulator*) SDKROOT=$ROOT/sdks/AppleTVSimulator.sdk ;; watchsimulator*) SDKROOT=$ROOT/sdks/WatchSimulator.sdk ;;
+				xrsimulator*) SDKROOT=$ROOT/sdks/XRSimulator.sdk ;; macosx*) SDKROOT=$ROOT/sdks/MacOSX.sdk ;;
+				*) echo "linux-metal: unknown sdk $1" >&2; exit 2 ;; esac; export SDKROOT; shift; continue ;;
 		esac
-		args="$args $(q "$a")"
+		args+=("$a")
 	done
-	local env="DYLD_FORCE_FLAT_NAMESPACE=1 DYLD_INSERT_LIBRARIES=$(q "$V$TC/libmetalshim.dylib")"
-	[ -n "$sdkroot" ] && env="$env SDKROOT=$(q "$V$(realpath "$sdkroot")")"
-	local dp=${X86SIM_METAL_DPREFIX:-$X86SIM_SCRATCH/metal-prefix}
-	local out rc
-	# a prefix an older Darling made is refused before anything runs ("... is not an initialized Darling prefix"): set
-	# it aside, make a new one, run again
-	for try in 1 2; do
-		rc=0
-		out=$(DPREFIX=$dp "$X86SIM_DARLING" shell /bin/sh -c "cd $(q "$V$(pwd -P)") && $env exec $(q "$V$TC/bin/$tool")$args" 2>&1) || rc=$?
-		if [ "$try" = 1 ] && [ "$rc" != 0 ] && printf %s "$out" | grep -q 'is not an initialized Darling prefix'; then
-			echo "linux-metal: $dp was made by an older Darling: moved to $dp.stale-$$, making a new one" >&2
-			mv "$dp" "$dp.stale-$$"
-			continue
-		fi
-		[ -n "$out" ] && printf '%s\n' "$out" >&2
-		return $rc
-	done
+	X86SIM_ROOT=${X86SIM_ROOT:-$ROOT} exec "$x86sim" tool "$tool" "${args[@]}"
 }
 
 me=$(basename "$0")

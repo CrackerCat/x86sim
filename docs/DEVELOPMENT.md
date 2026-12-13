@@ -190,9 +190,12 @@ the iOS one. Xcode's WatchSimulator.sdk has no IOKit, IOSurface, Metal or System
 which our binaries need: use the substitute for watchOS.
 
 `cargo install apple-codesign` for signing either way. Metal shaders (`xcrun metal` / `metallib`, the probe library and
-sdkcov's Core Image kernels) compile with Apple's own Metal toolchain, a public download like the runtimes
-(`build/metal-toolchain.py fetch`: about 840 MB from Apple, 380 MB kept in `sdks/metal-<build>/`), run under Darling by
-`build/linux-metal.sh`. The visionOS builds (`host/<name>/arm64-xros`) take `X86SIM_PLATFORM=xros` and
+sdkcov's Core Image kernels) compile with Apple's own Metal toolchain, a public download like the runtimes: `x86sim
+dev setup metal` (or `build/metal-toolchain.py fetch`, which runs it: about 840 MB from Apple, resumed when
+interrupted, 380 MB kept in `~/.local/share/omarchy-apple-dev/metal/metal-<build>/`; `path` prints it). It runs under
+Darling as `x86sim tool metal|metallib` (core `dev/setup/metal.rs`, the same one app builds use); `build/linux-metal.sh`
+is that command with this checkout's `sdks/` for `-sdk`, and `inspect` lists a metallib's functions. An install an
+older `metal-toolchain.py` left in `sdks/metal-<build>/` is still found. The visionOS builds (`host/<name>/arm64-xros`) take `X86SIM_PLATFORM=xros` and
 `XRSimulator.sdk` in the same way.
 
 A committed binary can be checked against its source this way too: rebuild it and compare (the only differences
