@@ -508,8 +508,47 @@ impl Enc {
 /// x86Sim: where a VRAM render target's texels go back to: the IOSurface's buffer, at the plane's offset and pitch.
 struct Proxy {
     buf: Buffer,
+    /// the surface's buffer id, for the mirrors a command buffer reaches
+    buf_id: u64,
     offset: u64,
     bpr: u64,
+    /// A surface the guest's CPU writes (a texture made without render-target usage: a layer's backing store), whose
+    /// VRAM texture is refreshed from the surface when its bytes change: `hash` is the bytes' hash at the last
+    /// refresh, `changes` how many checks in a row found them changed, and `volatile` the checks left to skip, each
+    /// refreshing without a look, for a surface that changes every frame (video), where the hash would only cost.
+    host_written: bool,
+    hash: Cell<Option<u64>>,
+    changes: Cell<u32>,
+    volatile: Cell<u32>,
+}
+
+/// A hash of `bytes`, four lanes of multiply-rotate mixing, on four threads past 4 MB (a 15 MB screen in about a
+/// millisecond). Only equality matters: a surface whose hash is unchanged is taken as unchanged.
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    fn lanes(bytes: &[u8]) -> u64 {
+        let mut h = [0x243F6A8885A308D3u64, 0x13198A2E03707344, 0xA4093822299F31D0, 0x082EFA98EC4E6C89];
+        let mut words = bytes.chunks_exact(8);
+        for (i, w) in (&mut words).enumerate() {
+            let x = u64::from_le_bytes(w.try_into().unwrap());
+            h[i & 3] = (h[i & 3] ^ x).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(29);
+        }
+        let tail = words.remainder().iter().fold(0u64, |a, &b| (a << 8) | b as u64);
+        h.iter().fold(tail ^ bytes.len() as u64, |a, &v| (a ^ v).wrapping_mul(0xD6E8FEB86659FD93).rotate_left(31))
+    }
+    const THREADS: usize = 4;
+    if bytes.len() < 4 << 20 {
+        return lanes(bytes);
+    }
+    let part = (bytes.len() / THREADS) & !7;
+    std::thread::scope(|s| {
+        let parts: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let b = if i == THREADS - 1 { &bytes[i * part..] } else { &bytes[i * part..(i + 1) * part] };
+                s.spawn(move || lanes(b))
+            })
+            .collect();
+        parts.into_iter().fold(0u64, |a, h| (a ^ h.join().unwrap()).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23))
+    })
 }
 
 /// A VRAM render target's surface: memfd (dev, inode, offset of the plane), bytes per row, width, height, pixel format.
@@ -523,6 +562,26 @@ pub struct State {
     /// The current encoder's pipeline is an Obj::RpsFailed / PsoFailed: its draws / dispatches are skipped
     skip_draws: Cell<bool>,
     mirrors: HashMap<u64, Mirror>,
+    /// The buffers the commands of the command buffer being committed looked up, and the buffers behind the
+    /// textures they looked up: the mirrors copied to the GPU before it and back after it (`cb_commit`). The GPU
+    /// reads and writes no other; copying every mirror at every commit was most of a phone's time on a device
+    /// that imports nothing (Dozen).
+    touched: RefCell<std::collections::HashSet<u64>>,
+    /// x86Sim: the host-written proxies (`Proxy::host_written`) the command buffer's commands read, checked for a
+    /// change of their surface's bytes at its commit
+    read_proxies: RefCell<std::collections::HashSet<u64>>,
+    /// A texture over a buffer (`tex_new_buf`, not a VRAM proxy) and its views: the buffer's id.
+    over: HashMap<u64, u64>,
+    /// Each mirror's GPU address range (start -> (end, buffer id)): an address in a command's bytes (`setBytes`)
+    /// counts as a reach of its mirror (`reach_in_bytes`).
+    mirror_spans: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// The client reports what its command buffers reach without naming it (HELLO version >= 2: `C_TOUCH` for the
+    /// buffers and textures of argument buffers and of `useHeap`'d heaps). Until it says so (an older metalhostd,
+    /// or before HELLO) every mirror is copied around every command buffer, as before `touched` existed.
+    reach_reported: bool,
+    /// MTLVK_NO_IMPORT=1: no guest buffer is imported, every one is mirrored (what a device that imports nothing,
+    /// Dozen, does; for tests of the mirror path on any GPU).
+    pub no_import: bool,
     helper: CommandQueue,
     out: Sink,
     pub log: bool,
@@ -547,6 +606,9 @@ pub struct State {
     /// x86Sim RAM 2: the `shared_vram` key of each proxied texture: the VRAM texture goes with the last proxy of its
     /// surface (it was kept for good: 8 full-screen surfaces, ~100 MB of VRAM, after Settings and Maps).
     proxy_keys: HashMap<u64, VramKey>,
+    /// x86Sim: the surfaces drawn through a VRAM texture (a render-target proxy was made over them): a host-written
+    /// proxy over one shares that texture, which holds what the GPU drew, so its bytes are not checked for a change
+    drawn: std::collections::HashSet<VramKey>,
     buf_keys: HashMap<u64, (u64, u64, u64)>,
     written: RefCell<std::collections::BTreeSet<u64>>,
     stats_seen: u32,
@@ -678,9 +740,22 @@ static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// (CPU-written surfaces it later draws into) came out gray when proxied, as the proxy missed the CPU's writes.
 static VRAM_MIN_PIXELS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("MTLVK_VRAM_MIN_PIXELS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000));
 
+/// x86Sim: MTLVK_MIRROR_ALL=1: every mirror is copied to the GPU before each command buffer and back after it, not
+/// only those it reaches (the behaviour before `touched`; for an app that reaches buffers in ways mtlvk cannot see).
+static MIRROR_ALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_MIRROR_ALL").is_ok_and(|v| v != "0"));
+
 /// x86Sim: MTLVK_TIMING=1: per command buffer, the time to encode it (CB_COMMIT received -> committed), from commit
 /// to the completed handler, and the GPU's own time; a summary (avg/p50/p95/max in ms) every 300 command buffers.
 static TIMING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("MTLVK_TIMING").is_some());
+/// MTLVK_TIMING=2: a line per command buffer too, its stages on the GPU's clock (CLOCK_MONOTONIC, as the runtime's
+/// GPU timestamps): encode, commit to GPU start, GPU run, GPU end to its completed handler, and its mirror copies.
+static TIMING_CB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_TIMING").is_ok_and(|v| v == "2"));
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a plain clock read into our own timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
 static TIMES: Mutex<Vec<(f64, f64, f64)>> = Mutex::new(Vec::new());
 fn timing_add(enc: f64, done: f64, gpu: f64) {
     let mut t = TIMES.lock().unwrap();
@@ -698,6 +773,31 @@ fn timing_add(enc: f64, done: f64, gpu: f64) {
     t.clear();
 }
 
+/// With MTLVK_TIMING: per command buffer, the mirrors copied to the GPU before it and back after it, in MB and ms;
+/// a summary every 300 command buffers.
+static MIRROR_TIMES: Mutex<Vec<(f64, f64, f64, f64)>> = Mutex::new(Vec::new());
+fn mirror_timing_add(up_mb: f64, up_ms: f64, down_mb: f64, down_ms: f64) {
+    let mut t = MIRROR_TIMES.lock().unwrap();
+    t.push((up_mb, up_ms, down_mb, down_ms));
+    if t.len() < 300 {
+        return;
+    }
+    let col = |f: &dyn Fn(&(f64, f64, f64, f64)) -> f64| {
+        let mut v: Vec<f64> = t.iter().map(f).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        format!("avg {:.2} p50 {:.2} max {:.2}", v.iter().sum::<f64>() / v.len() as f64, v[v.len() / 2], v[v.len() - 1])
+    };
+    eprintln!(
+        "mtlvk mirrors ({} cbs): up MB {} | up ms {} | down MB {} | down ms {}",
+        t.len(),
+        col(&|x| x.0),
+        col(&|x| x.1),
+        col(&|x| x.2),
+        col(&|x| x.3)
+    );
+    t.clear();
+}
+
 impl State {
     pub fn new(device: Device, out: Sink) -> Res<State> {
         let helper = device.new_command_queue(64).map_err(err("helper queue"))?;
@@ -710,6 +810,12 @@ impl State {
             objs: HashMap::new(),
             skip_draws: Cell::new(false),
             mirrors: HashMap::new(),
+            touched: Default::default(),
+            read_proxies: Default::default(),
+            over: HashMap::new(),
+            mirror_spans: Default::default(),
+            reach_reported: false,
+            no_import: std::env::var("MTLVK_NO_IMPORT").is_ok_and(|v| v != "0"),
             helper,
             out,
             log: std::env::var_os("MTLVK_LOG").is_some(),
@@ -722,6 +828,7 @@ impl State {
             proxy_views: HashMap::new(),
             shared_vram: HashMap::new(),
             proxy_keys: HashMap::new(),
+            drawn: Default::default(),
             buf_keys: HashMap::new(),
             written: Default::default(),
             stats_seen: 0,
@@ -744,15 +851,70 @@ impl State {
 
     fn buf(&self, id: u64) -> Res<&Buffer> {
         match self.objs.get(&id) {
-            Some(Obj::Buf(b)) => Ok(b),
+            Some(Obj::Buf(b)) => {
+                self.touched.borrow_mut().insert(id);
+                Ok(b)
+            }
             _ => Err(format!("no buffer {id:#x}")),
         }
     }
     fn tex(&self, id: u64) -> Res<&Texture> {
         match self.objs.get(&id) {
-            Some(Obj::Tex(t)) => Ok(t),
+            Some(Obj::Tex(t)) => {
+                if let Some(&buf) = self.over.get(&id) {
+                    self.touched.borrow_mut().insert(buf);
+                }
+                let root = *self.proxy_views.get(&id).unwrap_or(&id);
+                if self.proxies.get(&root).is_some_and(|p| p.host_written) {
+                    self.read_proxies.borrow_mut().insert(root);
+                }
+                Ok(t)
+            }
             _ => Err(format!("no texture {id:#x}")),
         }
+    }
+    /// `C_TOUCH`: a buffer or texture the command buffer's shaders may reach without a command naming it (through
+    /// an argument buffer or a heap): looked up as a command naming it would (`buf` / `tex`: its mirror, a texture's
+    /// buffer). A VRAM render target a shader can write (ShaderWrite usage) counts as written: it is copied back to
+    /// its surface. An id already deleted is no error (the argument buffer may still hold a released resource's
+    /// address).
+    fn touch(&self, id: u64) {
+        match self.objs.get(&id) {
+            Some(Obj::Buf(_)) => {
+                let _ = self.buf(id);
+            }
+            Some(Obj::Tex(t)) => {
+                if t.descriptor().usage.contains(TextureUsage::SHADER_WRITE) {
+                    self.mark(id);
+                }
+                let _ = self.tex(id);
+            }
+            _ => {}
+        }
+    }
+    /// A command's bytes (`setBytes`) that hold a mirror's GPU address: the shader can reach that buffer through
+    /// it. Metal wants such a buffer declared (`useResource:`, which marks it already); this also covers an app
+    /// that leaves it out. Every 8-byte-aligned word is looked up (a handful per call, nothing without mirrors).
+    fn reach_in_bytes(&self, bytes: &[u8]) {
+        if self.mirror_spans.is_empty() || !self.reach_reported {
+            return;
+        }
+        for w in bytes.chunks_exact(8) {
+            let a = u64::from_le_bytes(w.try_into().unwrap());
+            if a == 0 {
+                continue;
+            }
+            if let Some((_, &(end, id))) = self.mirror_spans.range(..=a).next_back() {
+                if a < end {
+                    self.touched.borrow_mut().insert(id);
+                }
+            }
+        }
+    }
+    /// Whether every mirror is copied around each command buffer: an older client that does not report what is
+    /// reached without being named, or MTLVK_MIRROR_ALL=1.
+    fn mirror_all(&self) -> bool {
+        *MIRROR_ALL || !self.reach_reported
     }
     fn lib(&self, id: u64) -> Res<&Library> {
         match self.objs.get(&id) {
@@ -809,9 +971,17 @@ impl State {
         let mut w = Wr::default();
         match op {
             HELLO => {
+                // x86Sim: the client's version (2: it reports what its command buffers reach without naming it,
+                // C_TOUCH); the reply ends with what this mtlvk takes (FEATURE_*), which an older client ignores
+                let version = r.u32();
+                self.reach_reported = version >= 2;
+                if self.log {
+                    eprintln!("mtlvk: client version {version}: {}", if self.reach_reported { "copies only the mirrors a command buffer reaches" } else { "copies every mirror around each command buffer" });
+                }
                 let (dev_name, registry) = device_identity(&self.device);
                 let name = format!("{dev_name} (Vulkan, x86Sim)");
                 w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes());
+                w.u32(FEATURE_TOUCH);
                 Some(w.0)
             }
             BUF_NEW => {
@@ -830,8 +1000,11 @@ impl State {
             OBJ_DEL => {
                 let id = r.u64();
                 self.objs.remove(&id);
-                self.mirrors.remove(&id);
+                if let Some(m) = self.mirrors.remove(&id) {
+                    self.mirror_spans.remove(&m.buffer.gpu_address());
+                }
                 self.proxies.remove(&id);
+                self.over.remove(&id);
                 self.proxy_views.remove(&id);
                 self.buf_keys.remove(&id);
                 // x86Sim Speed 7: these were never dropped (a released library kept its bytes for good)
@@ -849,6 +1022,7 @@ impl State {
                         }
                         None => {
                             self.shared_vram.remove(&k);
+                            self.drawn.remove(&k);
                         }
                     }
                 }
@@ -1116,7 +1290,11 @@ impl State {
         let map = Arc::new(Mapping { base: base.cast(), len: map_len });
         // SAFETY: inside the mapping.
         let ptr = unsafe { map.base.add(delta as usize) };
-        if shared {
+        if shared && self.no_import {
+            if crate::bufstate::mirrored("import off (MTLVK_NO_IMPORT)") {
+                eprintln!("mtlvk: buffer {id:#x}: import off (MTLVK_NO_IMPORT); mirroring it and every buffer after it");
+            }
+        } else if shared {
             // The whole mapping (page-aligned, whole pages: NVIDIA's and RADV's minImportedHostPointerAlignment is the
             // page) is imported as one block, the buffer placed at the plane's offset in it. By its address first
             // (VK_EXT_external_memory_host); where that is refused (amdgpu: libdrm asks USERPTR_ANONONLY, and these
@@ -1178,6 +1356,8 @@ impl State {
         self.objs.insert(id, Obj::Buf(b));
         self.kinds.insert(id, (if shared { Kind::BufMirror } else { Kind::BufCopy }, length));
         if shared {
+            let a = m.buffer.gpu_address();
+            self.mirror_spans.insert(a, (a + length.max(1), id));
             self.mirrors.insert(id, m);
             Ok(false)
         } else {
@@ -1337,10 +1517,15 @@ impl State {
         // x86Sim: a large IOSurface render target is drawn in a device-local texture and its texels copied to the
         // surface's buffer once, at the end of each command buffer that wrote it. The runtime's own copy form of a
         // texture over a host import copies the whole surface in before every submission that uses it as well.
+        // A sampled-only one (host-written) only where mtlvk can read the surface's bytes to see them change: a
+        // mirror, or an import by address (a udmabuf import has no `contents`, and its texture would never be
+        // refreshed); and only with ShaderRead usage (an Unknown-usage texture may be drawn into or written).
+        let host_readable = self.mirrors.contains_key(&buf) || b.contents().is_some();
         if self.vram_targets
             && iosurface != 0
             && planar == 0
-            && desc.usage.contains(TextureUsage::RENDER_TARGET)
+            && (desc.usage.contains(TextureUsage::RENDER_TARGET)
+                || (!desc.usage.contains(TextureUsage::SHADER_WRITE) && desc.usage.contains(TextureUsage::SHADER_READ) && host_readable))
             && desc.texture_type == TextureType::Type2D
             && desc.mipmap_level_count == 1
             && desc.sample_count == 1
@@ -1350,6 +1535,12 @@ impl State {
             let key = self.buf_keys.get(&buf).map(|k| (k.0, k.1, k.2 + offset, bpr, desc.width as u64, desc.height as u64, desc.pixel_format.as_raw()));
             let shared = key.and_then(|k| self.shared_vram.get(&k).cloned());
             let vram = match shared {
+                // a sampled surface's VRAM texture has no RenderTarget usage, and the runtime refuses a pass that
+                // draws into it: a render target over that surface draws into the surface itself, which the sampled
+                // texture's refresh then sees
+                Some(v) if desc.usage.contains(TextureUsage::RENDER_TARGET) && !v.descriptor().usage.contains(TextureUsage::RENDER_TARGET) => {
+                    Err("the surface's VRAM texture is a sampled one, made without RenderTarget usage".to_string())
+                }
                 Some(v) => {
                     // the VRAM texture's own index stays with the proxy that made it; this one needs none of its own
                     Ok(v)
@@ -1376,10 +1567,19 @@ impl State {
                         self.shared_vram.insert(k, v.clone());
                         self.proxy_keys.insert(id, k);
                     }
-                    if self.log {
-                        eprintln!("mtlvk: texture {id:#x}: drawn in VRAM, copied to the surface after each command buffer");
+                    let host_written = !desc.usage.contains(TextureUsage::RENDER_TARGET);
+                    // noted once the proxy exists, and dropped with the surface's VRAM texture (OBJ_DEL): a key left
+                    // behind would match a later surface at the same memfd offset, whose changes would go unseen
+                    if let (Some(k), false) = (key, host_written) {
+                        self.drawn.insert(k);
                     }
-                    self.proxies.insert(id, Proxy { buf: b, offset, bpr });
+                    if self.log {
+                        eprintln!(
+                            "mtlvk: texture {id:#x}: {}",
+                            if host_written { "kept in VRAM, refreshed from the surface when its bytes change" } else { "drawn in VRAM, copied to the surface after each command buffer" }
+                        );
+                    }
+                    self.proxies.insert(id, Proxy { buf: b, buf_id: buf, offset, bpr, host_written, hash: Cell::new(None), changes: Cell::new(0), volatile: Cell::new(0) });
                     let rid = v.gpu_resource_id().to_bits();
                     self.objs.insert(id, Obj::Tex(v));
                     self.kinds.insert(id, (Kind::TexProxy, 0));
@@ -1388,10 +1588,23 @@ impl State {
                 Err(e) => eprintln!("mtlvk: texture {id:#x}: no VRAM proxy ({e}); drawing into the surface"),
             }
         }
+        // with MTLVK_TIMING (or MTLVK_LOG) only: a video's frames or a layer's surfaces can make one of these per
+        // frame, and mtlvk's log is kept for the life of the helper
+        if (*TIMING || self.log) && desc.width as u64 * desc.height as u64 >= *VRAM_MIN_PIXELS {
+            eprintln!(
+                "mtlvk: texture {id:#x} over buffer {buf:#x}{}: {:?} {}x{} usage {:?}, in the runtime's copy form",
+                if iosurface != 0 { " (IOSurface)" } else { "" },
+                desc.pixel_format,
+                desc.width,
+                desc.height,
+                desc.usage
+            );
+        }
         let t = self.indexed(id, desc.pixel_format, desc.usage, |_, i| b.new_texture(&desc, i, offset, bpr).map_err(err("buffer new_texture")))?;
         let rid = t.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
+        self.over.insert(id, buf);
         Ok(rid)
     }
 
@@ -1407,6 +1620,9 @@ impl State {
         let root = *self.proxy_views.get(&parent).unwrap_or(&parent);
         if self.proxies.contains_key(&root) {
             self.proxy_views.insert(id, root);
+        }
+        if let Some(&buf) = self.over.get(&parent) {
+            self.over.insert(id, buf);
         }
         let pf = PixelFormat::try_from(pf).map_err(err("pixel format"))?;
         let tt = TextureType::try_from(ttype).map_err(err("texture type"))?;
@@ -1643,6 +1859,18 @@ impl State {
         let (level, slice) = (r.u32(), r.u32());
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
         let t = self.tex(id)?.clone();
+        // x86Sim: a host-written proxy holds its surface as of its last refresh, and the guest's CPU may have written
+        // the surface since: getBytes reads what the surface holds now
+        let root = *self.proxy_views.get(&id).unwrap_or(&id);
+        if let Some(p) = self.proxies.get(&root).filter(|p| p.host_written && !self.proxy_keys.get(&root).is_some_and(|k| self.drawn.contains(k))) {
+            if let Some(m) = self.mirrors.get(&p.buf_id) {
+                m.to_gpu();
+            }
+            let v = self.tex(root)?;
+            let (w, h) = (v.descriptor().width, v.descriptor().height);
+            let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
+            self.helper_blit(|e| e.copy_from_buffer(&p.buf, layout, [w, h, 1], v, place(0, 0, [0; 3])))?;
+        }
         let mut out = vec![0u8; len as usize];
         match t.get_bytes(&mut out, bpr, bpi, region, level, slice) {
             Ok(()) => Ok(out),
@@ -1668,6 +1896,8 @@ impl State {
             _ => return Err(format!("no queue {queue:#x}")),
         };
         let t_recv = std::time::Instant::now();
+        self.touched.borrow_mut().clear();
+        self.read_proxies.borrow_mut().clear();
         let count = r.u32();
         r.u32();
         let cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
@@ -1789,17 +2019,31 @@ impl State {
                         cb.encode_wait_for_event(ev.as_event(), v).map_err(err("wait"))?;
                     }
                 }
+                // x86Sim: what the command buffer reaches without naming it (anywhere in it: the mirrors are copied
+                // once, around the whole command buffer). Sent only to an mtlvk whose HELLO offered FEATURE_TOUCH.
+                C_TOUCH => {
+                    let n = c.u32();
+                    c.u32();
+                    for _ in 0..n {
+                        self.touch(c.u64());
+                    }
+                    if c.short {
+                        return Err("truncated touch list".into());
+                    }
+                }
                 k => return Err(format!("unknown command {k}")),
             }
         }
         enc.end()?;
         let written = std::mem::take(&mut *self.written.borrow_mut());
+        let mut copied_back: Vec<u64> = Vec::new();
         if !written.is_empty() {
             sum.proxy_copies = written.len();
             let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
             let mut r = Ok(());
             for id in written {
                 if let (Some(p), Ok(v)) = (self.proxies.get(&id), self.tex(id)) {
+                    copied_back.push(p.buf_id);
                     let (w, h) = (v.descriptor().width, v.descriptor().height);
                     let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
                     r = r.and(be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back")));
@@ -1808,13 +2052,105 @@ impl State {
             be.end_encoding();
             r?;
         }
-        let mirrors: Vec<Mirror> = self.mirrors.values().cloned().collect();
+        // x86Sim: a host-written surface the commands read is refreshed into its VRAM texture when its bytes changed
+        // since the last refresh (the runtime's copy form copied every such texture in before every submission)
+        let t_up = std::time::Instant::now();
+        let mut refresh: Vec<u64> = Vec::new();
+        let mut unchanged = 0u32;
+        let read = std::mem::take(&mut *self.read_proxies.borrow_mut());
+        for id in read {
+            let (Some(p), Ok(v)) = (self.proxies.get(&id), self.tex(id)) else { continue };
+            if self.proxy_keys.get(&id).is_some_and(|k| self.drawn.contains(k)) {
+                continue;
+            }
+            let (base, len) = match self.mirrors.get(&p.buf_id) {
+                Some(m) => (m.ptr as *const u8, m.len),
+                None => match p.buf.contents() {
+                    Some(c) => (c.as_ptr() as *const u8, p.buf.length() as usize),
+                    None => continue,
+                },
+            };
+            let span = (p.bpr * v.descriptor().height as u64) as usize;
+            let (Some(start), Some(end)) = (len.checked_sub(p.offset as usize), (p.offset as usize).checked_add(span)) else { continue };
+            if end > len || start == 0 {
+                continue;
+            }
+            let changed = if p.volatile.get() > 0 {
+                p.volatile.set(p.volatile.get() - 1);
+                true
+            } else {
+                // SAFETY: the plane's bytes, inside the guest's live mapping of the surface.
+                let hash = bytes_hash(unsafe { std::slice::from_raw_parts(base.add(p.offset as usize), span) });
+                let changed = p.hash.get() != Some(hash);
+                p.hash.set(Some(hash));
+                p.changes.set(if changed { p.changes.get() + 1 } else { 0 });
+                if p.changes.get() >= 4 {
+                    // changing every frame: refresh without a look for a while, then check again
+                    p.volatile.set(120);
+                    p.changes.set(0);
+                }
+                changed
+            };
+            if changed {
+                self.touched.borrow_mut().insert(p.buf_id);
+                refresh.push(id);
+            } else {
+                unchanged += 1;
+            }
+        }
+        let touched = std::mem::take(&mut *self.touched.borrow_mut());
+        // every mirror for an older client or MTLVK_MIRROR_ALL=1 (both ways), else those the command buffer reaches
+        let mirrors: Vec<Mirror> = if self.mirror_all() {
+            self.mirrors.values().cloned().collect()
+        } else {
+            touched.iter().filter_map(|id| self.mirrors.get(id).cloned()).collect()
+        };
         for m in &mirrors {
             m.to_gpu();
         }
+        for id in &refresh {
+            if let (Some(p), Ok(v)) = (self.proxies.get(id), self.tex(*id)) {
+                let (w, h) = (v.descriptor().width, v.descriptor().height);
+                let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
+                if let Err(e) = self.helper_blit(|e| e.copy_from_buffer(&p.buf, layout, [w, h, 1], v, place(0, 0, [0; 3]))) {
+                    eprintln!("mtlvk: texture {id:#x}: refresh from its surface failed ({e})");
+                }
+            }
+        }
+        let up_mb = mirrors.iter().map(|m| m.len).sum::<usize>() as f64 / 1048576.0;
+        let up_ms = t_up.elapsed().as_secs_f64() * 1000.0;
+        let down: std::collections::HashSet<u64> = touched.iter().chain(copied_back.iter()).copied().collect();
+        let mirrors_down: Vec<Mirror> = if self.mirror_all() { mirrors.clone() } else { down.iter().filter_map(|id| self.mirrors.get(id).cloned()).collect() };
+        let down_mb = mirrors_down.iter().map(|m| m.len).sum::<usize>() as f64 / 1048576.0;
         if !dumps.is_empty() {
             DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let desc = TIMING_CB.then(|| {
+            let largest = sum.targets.iter().max_by_key(|t| t.0 as u64 * t.1 as u64).map(|t| format!("{}x{}", t.0, t.1)).unwrap_or_default();
+            let mut big: Vec<String> = touched
+                .iter()
+                .filter_map(|id| self.mirrors.get(id).map(|m| (id, m.len)))
+                .filter(|&(_, len)| len >= 1 << 20)
+                .map(|(id, len)| {
+                    let textures = self.over.iter().filter(|(_, b)| *b == id).count();
+                    format!("{id:#x}:{:.1}MB/{textures}tex", len as f64 / 1048576.0)
+                })
+                .collect();
+            big.sort();
+            format!(
+                "{} pass(es) [largest {largest}] {} draw(s) {} dispatch(es) {} blit(s) {} proxy copy(ies); surfaces refreshed {} unchanged {unchanged}; big mirrors touched [{}]{}",
+                sum.passes,
+                sum.draws,
+                sum.dispatches,
+                sum.blits,
+                sum.proxy_copies,
+                refresh.len(),
+                big.join(" "),
+                if self.mirror_all() { " (every mirror copied)" } else { "" }
+            )
+        });
+        let tc_mono = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tc_mono2 = tc_mono.clone();
         let out = self.out.clone();
         let t_commit = std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
         let t_commit2 = t_commit.clone();
@@ -1836,8 +2172,28 @@ impl State {
                     let _ = std::fs::write(name, unsafe { std::slice::from_raw_parts(c.as_ptr(), b.length() as usize) });
                 }
             }
-            for m in &mirrors {
+            let t_down = std::time::Instant::now();
+            for m in &mirrors_down {
                 m.to_host();
+            }
+            let down_ms = t_down.elapsed().as_secs_f64() * 1000.0;
+            if *TIMING {
+                mirror_timing_add(up_mb, up_ms, down_mb, down_ms);
+            }
+            if let Some(desc) = &desc {
+                let (tc, gs, ge, now) = (tc_mono2.load(std::sync::atomic::Ordering::Relaxed), cb.gpu_start_time(), cb.gpu_end_time(), mono_ns());
+                let ms = |a: u64, b: u64| (b as f64 - a as f64) / 1e6;
+                eprintln!(
+                    "mtlvk cb {id:#x}: encode {:.1} | commit->gpu start {:.1} | gpu {:.1} | gpu end->done {:.1} | mirrors up {:.1} MB {:.1} ms down {:.1} MB {:.1} ms | {desc}",
+                    (t_commit2.get().map(|t| (*t - t_recv).as_secs_f64()).unwrap_or(0.0)) * 1000.0,
+                    ms(tc, gs),
+                    ms(gs, ge),
+                    ms(ge, now),
+                    up_mb,
+                    up_ms,
+                    down_mb,
+                    down_ms
+                );
             }
             let ok = matches!(cb.status(), CommandBufferStatus::Completed);
             let mut w = Wr::default();
@@ -1846,6 +2202,7 @@ impl State {
         })
         .map_err(err("completed handler"))?;
         let _ = t_commit.set(std::time::Instant::now());
+        tc_mono.store(mono_ns(), std::sync::atomic::Ordering::Relaxed);
         // noted before the commit: the completed handler can run before commit() returns
         let t = crate::hang::committed(self.conn, id, sum);
         let _ = token.set(t);
@@ -2070,14 +2427,21 @@ impl State {
             }
             C_CS_BYTES => {
                 let (index, len) = (c.u32(), c.u32());
-                enc.set_bytes(c.bytes(len as usize), index).map_err(e)?;
+                let bytes = c.bytes(len as usize);
+                self.reach_in_bytes(bytes);
+                enc.set_bytes(bytes, index).map_err(e)?;
             }
             C_CS_TEXTURE => {
                 let (t, index) = (c.u64(), c.u32());
                 if KNOBS.log_passes {
                     eprintln!("mtlvk: compute texture {t:#x} index {index}");
                 }
-                self.mark(t);
+                // a host-written proxy has no ShaderWrite usage: a kernel only reads it, and a copy back would put
+                // its last refresh over what the guest's CPU wrote to the surface since
+                let root = *self.proxy_views.get(&t).unwrap_or(&t);
+                if !self.proxies.get(&root).is_some_and(|p| p.host_written) {
+                    self.mark(t);
+                }
                 let t = if t == 0 { None } else { Some(self.tex(t)?) };
                 enc.set_texture(t, index).map_err(e)?;
             }
@@ -2222,6 +2586,7 @@ impl State {
             C_RE_BYTES => {
                 let (stage, index, len, _) = (c.u32(), c.u32(), c.u32(), c.u32());
                 let bytes = c.bytes(len as usize);
+                self.reach_in_bytes(bytes);
                 if SAMPLED_MATCH.with(|c| c.get()) {
                     eprintln!("mtlvk:   stage {stage} bytes {index}: {:02x?}", &bytes[..bytes.len().min(64)]);
                 }
@@ -2920,6 +3285,124 @@ pub fn selftest(device: &Device) -> Res<()> {
         }
         println!("IOSurface VRAM copy-back stride 1206/4864 ok");
     }
+    // A sampled-only IOSurface texture (a layer's backing store) is kept in VRAM: what the GPU reads of it follows
+    // the guest's CPU writes to the surface, at the next command buffer that reads it and through getBytes
+    {
+        const W: u64 = 1024;
+        const H: u64 = 1024;
+        const BPR: u64 = W * 4;
+        let bytes = (BPR * H) as usize;
+        let memfd = unsafe { libc::memfd_create(c"sampled".as_ptr(), 0) };
+        unsafe { libc::ftruncate(memfd, bytes as i64) };
+        let base = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
+        let surf = unsafe { std::slice::from_raw_parts_mut(base, bytes) };
+        surf.fill(0x11);
+        let mut w = Wr::default();
+        w.u64(0x201).u64(bytes as u64).u64(0).u64(0).u32(1).u32(1);
+        s.handle(BUF_NEW, &w.0, Some(unsafe { OwnedFd::from_raw_fd(libc::dup(memfd)) }));
+        let mut w = Wr::default();
+        w.u64(0x203).u64(bytes as u64).u64(0).u64(0).u32(0).u32(0);
+        s.handle(BUF_NEW, &w.0, None);
+        // usage ShaderRead only
+        let mut w = Wr::default();
+        w.u64(0x202).u64(0x201).u32(2).u32(80).u64(W).u64(H).u64(1).u32(1).u32(1).u64(1).u64(0).u64(0x1).u32(0x05040302).u32(1).u64(0).u64(BPR).u32(1).u32(0);
+        let rep = s.handle(TEX_NEW_BUF, &w.0, None).unwrap();
+        if rep[0] != 0 {
+            return Err("sampled TEX_NEW_BUF failed".into());
+        }
+        if !s.proxies.get(&0x202).is_some_and(|p| p.host_written) {
+            return Err("sampled: expected a host-written VRAM proxy for a 1024x1024 sampled IOSurface".into());
+        }
+        // the GPU reads the texture: copied whole into buffer 0x203
+        let read_back = |s: &mut State, cb: u64| -> Res<u8> {
+            let mut body = Wr::default();
+            body.u64(0x202).u32(0).u32(0).u64(0).u64(0).u64(0).u64(W).u64(H).u64(1).u64(0x203).u64(0).u64(BPR).u64(BPR * H);
+            let mut cmds = Wr::default();
+            cmds.u32(C_COPY_TB).u32(body.0.len() as u32).bytes(&body.0);
+            let mut w = Wr::default();
+            w.u64(0x103).u64(cb).u32(1).u32(0).bytes(&cmds.0);
+            s.handle(CB_COMMIT, &w.0, None);
+            let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(err("sampled completion"))?;
+            let mut r = Rd::new(&p);
+            let (_, status) = (r.u64(), r.u32());
+            if status != 4 {
+                return Err("sampled command buffer failed".into());
+            }
+            let c = s.buf(0x203)?.contents().ok_or("no contents")?;
+            // SAFETY: inside the buffer's `bytes`.
+            Ok(unsafe { *c.as_ptr().add(bytes / 2 + 5) })
+        };
+        let first = read_back(&mut s, 0x21)?;
+        surf[bytes / 2..bytes / 2 + 16].fill(0x22);
+        let changed = read_back(&mut s, 0x22)?;
+        let unchanged = read_back(&mut s, 0x23)?;
+        let changes = s.proxies.get(&0x202).map(|p| p.changes.get());
+        surf[bytes / 2..bytes / 2 + 16].fill(0x33);
+        let mut w = Wr::default();
+        w.u64(0x202).u64(0).u64(H / 2).u64(0).u64(4).u64(1).u64(1).u32(0).u32(0).u64(16).u64(16).u64(16);
+        let got = s.handle(TEX_GETBYTES, &w.0, None).unwrap();
+        println!("sampled surface: read {first:#x}, after a CPU write {changed:#x}, again {unchanged:#x} (changes in a row {changes:?}), getBytes after another {:#x}", got[16 + 5]);
+        if (first, changed, unchanged, changes, got[16 + 5]) != (0x11, 0x22, 0x22, Some(0), 0x33) {
+            return Err("sampled surface: the VRAM texture does not follow the surface's bytes".into());
+        }
+        // reached only through an argument buffer or a heap (C_TOUCH, no command naming it): refreshed all the same
+        // (the hash taken at that commit is the surface's new one, and a later read sees the bytes without another)
+        surf[bytes / 2..bytes / 2 + 16].fill(0x44);
+        let mut x = Wr::default();
+        x.u32(1).u32(0).u64(0x202);
+        let mut cmds = Wr::default();
+        cmds.u32(C_TOUCH).u32(x.0.len() as u32).bytes(&x.0);
+        let mut w = Wr::default();
+        w.u64(0x103).u64(0x26).u32(1).u32(0).bytes(&cmds.0);
+        s.handle(CB_COMMIT, &w.0, None);
+        let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(err("touch completion"))?;
+        let status = Rd::new(&p[8..]).u32();
+        let hashed = s.proxies.get(&0x202).and_then(|p| p.hash.get()) == Some(bytes_hash(surf));
+        let after = read_back(&mut s, 0x27)?;
+        println!("sampled surface reached only through C_TOUCH: status {status}, refreshed at that commit {hashed}, then reads {after:#x}");
+        if status != 4 || !hashed || after != 0x44 {
+            return Err("sampled surface reached through C_TOUCH: not refreshed".into());
+        }
+        // a render target made over the same surface later cannot share the sampled texture (no RenderTarget usage,
+        // the runtime refuses the pass): it draws into the surface, and the sampled texture then shows what it drew
+        let mut w = Wr::default();
+        w.u64(0x204).u64(0x201).u32(2).u32(80).u64(W).u64(H).u64(1).u32(1).u32(1).u64(1).u64(0).u64(0x4 | 0x1).u32(0x05040302).u32(1).u64(0).u64(BPR).u32(1).u32(0);
+        if s.handle(TEX_NEW_BUF, &w.0, None).unwrap()[0] != 0 {
+            return Err("render target over the sampled surface: TEX_NEW_BUF failed".into());
+        }
+        let mut pass = Wr::default();
+        for i in 0..MAX_COLOR {
+            pass.u64(if i == 0 { 0x204 } else { 0 }).u32(0).u32(0).u32(0).u32(2).u32(1).u32(0);
+            pass.f64(0.0).f64(1.0).f64(0.0).f64(1.0).u64(0).u32(0).u32(0);
+        }
+        for _ in 0..2 {
+            pass.u64(0).u32(0).u32(0).u32(0).u32(0).u32(0).u32(0).f64(0.0).f64(0.0).f64(0.0).f64(0.0).u64(0).u32(0).u32(0);
+        }
+        pass.u64(W).u64(H).u64(0).u64(1);
+        let mut cmds = Wr::default();
+        cmds.u32(C_RENDER_PASS).u32(pass.0.len() as u32).bytes(&pass.0);
+        let mut w = Wr::default();
+        w.u64(0x103).u64(0x24).u32(1).u32(0).bytes(&cmds.0);
+        s.handle(CB_COMMIT, &w.0, None);
+        let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(err("render target completion"))?;
+        let status = Rd::new(&p[8..]).u32();
+        // a green clear: the byte read back (byte 1 of a BGRA texel) is 255
+        let drawn = read_back(&mut s, 0x25)?;
+        println!("render target over the sampled surface: status {status}, the sampled texture reads {drawn:#x} where it drew");
+        if status != 4 || drawn < 0xfe {
+            return Err("render target over a sampled surface: not drawn, or not seen by the sampled texture".into());
+        }
+        for id in [0x204u64, 0x202, 0x203, 0x201] {
+            let mut w = Wr::default();
+            w.u64(id);
+            s.handle(OBJ_DEL, &w.0, None);
+        }
+        unsafe {
+            libc::munmap(base.cast(), bytes);
+            libc::close(memfd);
+        }
+        println!("IOSurface sampled texture refresh ok");
+    }
     selftest_shared_samplers(device, &mut s)
 }
 
@@ -3224,7 +3707,172 @@ pub fn selftest_compute(device: &Device, metallib: &[u8]) -> Res<()> {
     if bad != 0 {
         return Err("a texture sharing a render-target-only VRAM texture reads nothing".into());
     }
-    Ok(())
+    selftest_reach(device, metallib)
+}
+
+/// x86Sim (PR #330): with every buffer mirrored (`no_import`, MTLVK_NO_IMPORT), a buffer the GPU reaches only
+/// through an address must still be copied around the command buffer: via_ptr reads `src` and writes `dst` through
+/// the addresses in its buffer(0). The CPU rewrites `src` after BUF_NEW (the GPU must see the new values) and the
+/// GPU's writes to `dst` must reach the CPU. One command buffer per way of reaching them; a control case where
+/// nothing reports them must see the stale copy (else the mirror path is not what is being tested).
+fn selftest_reach(device: &Device, metallib: &[u8]) -> Res<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum How {
+        /// the argument buffer bound, `src`/`dst` in a C_TOUCH: what metalhostd sends for an argument buffer's slots
+        /// and for a used heap's resources
+        Touch,
+        /// as Touch, `dst` reported as a texture over it (an argument buffer's texture slot)
+        TouchTex,
+        /// the argument buffer bound, `src`/`dst` declared with useResource (CS_USE)
+        Use,
+        /// the addresses in setBytes, nothing declared
+        Bytes,
+        /// the argument buffer bound, nothing reported
+        Nothing,
+    }
+    const N: usize = 256;
+    let cases: [(&str, u32, How, bool); 6] = [
+        ("argument buffer, slots reported (C_TOUCH)", 2, How::Touch, true),
+        ("a texture over dst reported (C_TOUCH), its buffer copied", 2, How::TouchTex, true),
+        ("useResource (CS_USE)", 2, How::Use, true),
+        ("addresses in setBytes, no useResource", 2, How::Bytes, true),
+        ("older client (HELLO version 1), nothing reported", 1, How::Nothing, true),
+        ("control: version 2, nothing reported (stale expected)", 2, How::Nothing, false),
+    ];
+    let mut failed = Vec::new();
+    for (ci, &(name, version, how, fresh)) in cases.iter().enumerate() {
+        // MTLVK_MIRROR_ALL=1 copies every mirror: the control sees fresh data too
+        let fresh = fresh || *MIRROR_ALL;
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
+        let tx = Mutex::new(tx);
+        let mut s = State::new(
+            device.clone(),
+            Arc::new(move |op, _, p| {
+                let _ = tx.lock().unwrap().send((op, p));
+            }),
+        )?;
+        s.no_import = true;
+        let mut w = Wr::default();
+        w.u32(version).u32(std::process::id());
+        let hello = s.handle(HELLO, &w.0, None).unwrap();
+        let mut r = Rd::new(&hello);
+        r.bytes(28);
+        let nl = r.u32();
+        r.bytes(nl as usize);
+        if r.u32() & FEATURE_TOUCH == 0 {
+            return Err("HELLO does not offer FEATURE_TOUCH".into());
+        }
+        let mut w = Wr::default();
+        w.u64(100).u64(metallib.len() as u64).bytes(metallib);
+        if s.handle(LIB_NEW, &w.0, None).unwrap()[0..4] != [0; 4] {
+            return Err("LIB_NEW failed".into());
+        }
+        let mut w = Wr::default();
+        w.u64(230).u64(100).u32(7).u32(0).bytes(b"via_ptr");
+        if s.handle(FUNC_NEW, &w.0, None).unwrap()[0..4] != [0; 4] {
+            return Err("FUNC_NEW via_ptr".into());
+        }
+        let mut w = Wr::default();
+        w.u64(231).u64(230).u32(0).u32(0);
+        if s.handle(CPS_NEW, &w.0, None).unwrap()[0..4] != [0; 4] {
+            return Err("CPS_NEW via_ptr".into());
+        }
+        let mk = |s: &mut State, id: u64, len: usize| -> Res<&'static mut [u8]> {
+            // SAFETY: plain syscalls; the mapping is leaked for the test.
+            let fd = unsafe { libc::memfd_create(c"selftest".as_ptr(), 0) };
+            unsafe { libc::ftruncate(fd, len as i64) };
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) } as *mut u8;
+            let mut w = Wr::default();
+            w.u64(id).u64(len as u64).u64(0).u64(0).u32(1).u32(1);
+            if s.handle(BUF_NEW, &w.0, Some(unsafe { OwnedFd::from_raw_fd(fd) })).unwrap()[0..4] != [0; 4] {
+                return Err("BUF_NEW".into());
+            }
+            Ok(unsafe { std::slice::from_raw_parts_mut(p, len) })
+        };
+        let f32s = |b: &'static mut [u8]| unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut f32, b.len() / 4) };
+        let (src, dst, args) = (301u64, 302u64, 303u64);
+        let sv = f32s(mk(&mut s, src, N * 4)?);
+        let dv = f32s(mk(&mut s, dst, N * 4)?);
+        let av = mk(&mut s, args, 24)?;
+        if how == How::TouchTex {
+            // R32Float, 256x1, shader-read, over dst
+            let mut w = Wr::default();
+            w.u64(304).u64(dst).u32(2).u32(55).u64(N as u64).u64(1).u64(1).u32(1).u32(1).u64(1).u64(0).u64(1).u32(0x05040302).u32(1);
+            w.u64(0).u64((N * 4) as u64).u32(0).u32(0);
+            if s.handle(TEX_NEW_BUF, &w.0, None).unwrap()[0..4] != [0; 4] {
+                return Err("TEX_NEW_BUF over dst".into());
+            }
+        }
+        if ![src, dst, args].iter().all(|id| s.mirrors.contains_key(id)) {
+            return Err("MTLVK_NO_IMPORT: a buffer was not mirrored".into());
+        }
+        let gpu_of = |s: &State, id: u64| s.buf(id).unwrap().gpu_address();
+        let mut ptrs = Wr::default();
+        ptrs.u64(gpu_of(&s, src)).u64(gpu_of(&s, dst)).u32(N as u32).u32(0);
+        // CPU writes after BUF_NEW (which copied the then-zero pages to the GPU): only a copy at the commit shows them
+        for (i, x) in sv.iter_mut().enumerate() {
+            *x = 3.0 * i as f32 + 7.0;
+        }
+        dv.fill(-1.0);
+        av.copy_from_slice(&ptrs.0);
+        let mut w = Wr::default();
+        w.u64(400);
+        s.handle(QUEUE_NEW, &w.0, None);
+        let mut cmds = Wr::default();
+        let mut n = 0u32;
+        let mut cmd = |k: u32, body: &Wr| {
+            cmds.u32(k).u32(body.0.len() as u32).bytes(&body.0);
+            n += 1;
+        };
+        let mut x = Wr::default();
+        x.u32(0).u32(0);
+        cmd(C_CS_BEGIN, &x);
+        let mut x = Wr::default();
+        x.u64(231);
+        cmd(C_CS_PIPELINE, &x);
+        let mut x = Wr::default();
+        if how == How::Bytes {
+            x.u32(0).u32(ptrs.0.len() as u32).bytes(&ptrs.0);
+            cmd(C_CS_BYTES, &x);
+        } else {
+            x.u64(args).u64(0).u32(0).u32(0);
+            cmd(C_CS_BUFFER, &x);
+        }
+        if how == How::Use {
+            for (id, usage) in [(src, 1u32), (dst, 2)] {
+                let mut x = Wr::default();
+                x.u64(id).u32(usage).u32(0);
+                cmd(C_CS_USE, &x);
+            }
+        }
+        let mut x = Wr::default();
+        x.u32(0).u32(0).u64(N as u64).u64(1).u64(1).u64(64).u64(1).u64(1);
+        cmd(C_CS_DISPATCH, &x);
+        cmd(C_CS_END, &Wr::default());
+        if how == How::Touch || how == How::TouchTex {
+            // as metalhostd appends it: after the encoders, with an id already deleted (ignored)
+            let mut x = Wr::default();
+            x.u32(3).u32(0).u64(src).u64(if how == How::Touch { dst } else { 304 }).u64(0xdead);
+            cmd(C_TOUCH, &x);
+        }
+        let mut w = Wr::default();
+        w.u64(400).u64(500 + ci as u64).u32(n).u32(0).bytes(&cmds.0);
+        s.handle(CB_COMMIT, &w.0, None);
+        let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(20)).map_err(err("completion"))?;
+        let mut r = Rd::new(&p);
+        let (_, status) = (r.u64(), r.u32());
+        let wrong = (0..N).filter(|&i| dv[i] != sv[i] * 2.0 + 1.0).count();
+        let ok = status == 4 && (wrong == 0) == fresh;
+        println!("reach: {name}: status {status}, {wrong}/{N} wrong (dst[1] = {}, {} expected): {}", dv[1], if fresh { "0" } else { "all" }, if ok { "ok" } else { "FAIL" });
+        if !ok {
+            failed.push(name);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("buffers reached through an address, mirrored: {}", failed.join("; ")))
+    }
 }
 
 #[cfg(test)]
@@ -3300,5 +3948,37 @@ mod tests {
         let mut w = Wr::default();
         w.u32(1).u32(0).u32(0).u32(0).u32(1).u32(0).u32(0).u32(999).u32(0).u32(0);
         assert!(stage_input_desc(&mut Rd::new(&w.0)).is_err());
+    }
+
+    /// A surface is refreshed when its bytes' hash changes: the hash must move on any change, in either path (one
+    /// thread below 4 MB, four above), and stay put otherwise.
+    #[test]
+    fn bytes_hash_moves_on_any_change() {
+        for len in [0usize, 1, 7, 8, 9, 4095, 1 << 16, (4 << 20) + 13] {
+            let mut a: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            let h = bytes_hash(&a);
+            assert_eq!(h, bytes_hash(&a), "len {len}: not deterministic");
+            for at in [0, len / 3, len / 2, len.saturating_sub(1)] {
+                if len == 0 {
+                    break;
+                }
+                a[at] ^= 1;
+                assert_ne!(h, bytes_hash(&a), "len {len}: a change at {at} went unseen");
+                a[at] ^= 1;
+            }
+            let mut longer = a.clone();
+            longer.push(0);
+            assert_ne!(h, bytes_hash(&longer), "len {len}: a trailing byte went unseen");
+        }
+    }
+
+    /// One row rewritten in a screen-sized plane, as a layer redraw does, is seen by the hash.
+    #[test]
+    fn bytes_hash_sees_one_changed_row_of_a_screen() {
+        let (bpr, rows) = (1320usize * 4, 2868usize);
+        let mut plane = vec![0x80u8; bpr * rows];
+        let h = bytes_hash(&plane);
+        plane[bpr * 1000..bpr * 1001].fill(0x81);
+        assert_ne!(h, bytes_hash(&plane));
     }
 }

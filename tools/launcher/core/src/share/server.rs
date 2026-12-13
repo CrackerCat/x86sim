@@ -948,7 +948,8 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
             json_resp(&mut s, 200, &serde_json::to_value(me).unwrap_or_default())
         }
         ("GET", ["api", "phones"]) => {
-            let all = srv.phones();
+            // the page's poll: what it shows may come from the hub's shared /proc snapshot (instance::showing)
+            let all = instance::showing(|| srv.phones());
             let v: Vec<Value> = all.as_array().into_iter().flatten().filter(|p| srv.visible(&g, p["id"].as_str().unwrap_or(""))).cloned().collect();
             // (x86sim_hubapi::PhoneList)
             json_resp(&mut s, 200, &json!({"schema": 1, "phones": v}))
@@ -964,7 +965,7 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
             json_resp(&mut s, 200, &json!({"server": st, "streams": streams, "available": tunnel::available()}))
         }
         // the host limits (crate::limits): their use for control links; the settings file, and changing it, the owner's
-        ("GET", ["api", "limits"]) if control => match crate::limits::status() {
+        ("GET", ["api", "limits"]) if control => match instance::showing(crate::limits::status) {
             Ok(st) => {
                 let defaults: serde_json::Map<String, Value> = crate::limits::GLOBAL.iter().map(|(k, d, t)| (k.to_string(), json!({"default": d, "tip": t}))).collect();
                 json_resp(&mut s, 200, &json!({"status": st, "config": if owner { Some(crate::limits::load_config()) } else { None }, "settings": defaults, "owner": owner}))
@@ -1033,10 +1034,17 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
                         Err(e) => error(&mut s, 409, format!("{e:#}")),
                     }
                 }
-                "screenshot.png" => match video::snapshot_png(&inst) {
-                    Some(png) => {
+                // GitHub #309: X-Frame-Seq / X-Frame-Time (the frame's number and publish time, Unix ns); ?fresh[=MS]
+                // (default 1000): if no frame was published since the request, waits that long for one (X-Frame-Fresh:
+                // whether one came)
+                "screenshot.png" => match video::snapshot_png(&inst, req.query.get("fresh").map(|v| std::time::Duration::from_millis(v.parse().unwrap_or(1000)))) {
+                    Some(shot) => {
                         let name = format!("{}-{}.png", inst.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), now_s());
-                        respond(&mut s, 200, "image/png", &[("Content-Disposition", format!("attachment; filename=\"{name}\""))], &png)
+                        let mut h = vec![("Content-Disposition", format!("attachment; filename=\"{name}\"")), ("X-Frame-Seq", shot.seq.to_string()), ("X-Frame-Time", shot.t_ns.to_string())];
+                        if let Some(f) = shot.fresh {
+                            h.push(("X-Frame-Fresh", if f { "1" } else { "0" }.to_string()));
+                        }
+                        respond(&mut s, 200, "image/png", &h, &shot.png)
                     }
                     None => error(&mut s, 409, "no frame: is the device running?"),
                 },
@@ -1060,8 +1068,14 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
                 "features" if control => answer(&mut s, srv.devices.features(&inst)),
                 "simulate" if control => answer(&mut s, srv.devices.simulate(&inst)),
                 "gpu" if control => answer(&mut s, srv.devices.gpu(&inst)),
+                "location" if control => answer(&mut s, srv.devices.location(&inst)),
                 _ => error(&mut s, 404, "not found"),
             }
+        }
+        ("POST", ["api", "phones", id, "location"]) if control && srv.visible(&g, id) => {
+            let Some(inst) = device(&mut s, id) else { return };
+            let b: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            answer(&mut s, srv.devices.set_location(&inst, &b))
         }
         ("POST", ["api", "phones", id, "features" | "simulate" | "gpu" | "restart"]) if control && srv.visible(&g, id) => {
             let Some(inst) = device(&mut s, id) else { return };

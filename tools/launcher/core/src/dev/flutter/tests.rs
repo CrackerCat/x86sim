@@ -822,3 +822,19 @@ fn app_podfile() {
     assert_eq!(linked.swift_args(), ["-Xswiftc", "-I", "-Xswiftc", "/p/models", "-Xlinker", "-lmodels"]);
     std::fs::remove_dir_all(&t).ok();
 }
+
+#[test]
+fn expand_xcconfig_references() {
+    let vars: std::collections::HashMap<&str, &str> = [("PODS_ROOT", "/p/Pods"), ("PODS_CONFIGURATION_BUILD_DIR", "/b/Debug-iphonesimulator")].into_iter().collect();
+    assert_eq!(
+        package::expand(r#"$(inherited) -D COCOAPODS -Xcc -fmodule-map-file="${PODS_CONFIGURATION_BUILD_DIR}/Google-Maps-iOS-Utils/GoogleMapsUtils.modulemap" -Xcc -fmodule-map-file="${PODS_ROOT}/Headers/Public/google_maps_flutter_ios/google_maps_flutter_ios.modulemap""#, &vars),
+        r#" -D COCOAPODS -Xcc -fmodule-map-file="/b/Debug-iphonesimulator/Google-Maps-iOS-Utils/GoogleMapsUtils.modulemap" -Xcc -fmodule-map-file="/p/Pods/Headers/Public/google_maps_flutter_ios/google_maps_flutter_ios.modulemap""#
+    );
+    assert_eq!(package::expand("$(UNKNOWN)/x $5 ${OPEN", &vars), "/x $5 ${OPEN");
+}
+
+#[test]
+fn registrant_flags_pair_only_flags_with_values() {
+    let c: Vec<String> = ["-DCOCOAPODS", "-Xcc", "-fmodule-map-file=/b/M.modulemap", "-D", "DEBUG", "-I", "/p/models", "-F", "/b/F", "-Xcc", "-I/h"].map(String::from).into();
+    assert_eq!(package::registrant_flags(&c), ["-fmodule-map-file=/b/M.modulemap", "-I", "/p/models", "-F", "/b/F", "-I/h"]);
+}

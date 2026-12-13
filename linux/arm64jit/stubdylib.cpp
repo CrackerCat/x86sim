@@ -175,7 +175,7 @@ std::string stub_real_copy(const std::string &install, const std::vector<uint8_t
 }  // namespace
 
 std::vector<std::string> cache_exports(const std::string &cache_path, const std::string &image, std::vector<u64> *addrs,
-                                       u64 *text_lo, u64 *text_hi) {
+                                       u64 *text_lo, u64 *text_hi, bool optional) {
     struct File { const uint8_t *p; size_t size; };
     std::vector<File> files;
     static const char *suffixes[] = {"", ".01", ".02", ".03", ".04", ".05", ".06", ".07", ".08", ".09", ".10"};
@@ -227,7 +227,7 @@ std::vector<std::string> cache_exports(const std::string &cache_path, const std:
         break;
     }
     for (auto &f : files) munmap((void *)f.p, f.size);
-    if (out.empty()) die("%s: not in the cache or no exports", image.c_str());
+    if (out.empty() && !optional) die("%s: not in the cache or no exports", image.c_str());
     return out;
 }
 

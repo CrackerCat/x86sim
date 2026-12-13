@@ -1,6 +1,6 @@
 # CoreSimulatorBridge: simctl's device side
 
-A device runs Apple's own `CoreSimulatorBridge` (from the user's Xcode.xip, core `applesim.rs`: CoreSimulator 1174.21's
+With Apple's simulator parts set up, a device runs Apple's own `CoreSimulatorBridge` (from the user's Xcode.xip, core `applesim.rs`: CoreSimulator 1174.21's
 `Resources/Platforms/<platform>/usr/libexec/CoreSimulatorBridge`) as its launchd job `com.apple.CoreSimulator.bridge`,
 with Apple's plist (`Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist`: KeepAlive, MachServices
 `com.apple.CoreSimulator.host_support`, `.accessibility`, `.SimPasteboardInterface`, `.darwin_notification_bridge`,
@@ -8,12 +8,38 @@ with Apple's plist (`Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist`
 changes: the program path climbed out of the runtime root (as x86Sim's own jobs), `DYLD_FRAMEWORK_PATH` to the
 platform's `Library/PrivateFrameworks`, because the Bridge links CoreSimulatorUtilities by its Mac path
 (`/Library/Developer/PrivateFrameworks/CoreSimulator.framework/.../CoreSimulatorUtilities`), and its stdout and stderr
-to the device's log. `X86SIM_BRIDGE=0` leaves it out.
+to the device's log.
+
+## Without the Bridge: x86Sim's own
+
+Each boot picks the device side of the app commands as it picks the SimulatorHID (core `applesim::bridge`, logged as
+`app commands: ...`): Apple's Bridge when its parts are set up for the platform (the binary and its plist), else
+x86Sim's own code in the same job, `host/openurl/own.m`. `X86SIM_BRIDGE=auto` (default) | `apple` (only Apple's; without
+its parts the app commands fail, saying why) | `own` | `0` (Apple's left out, as before: x86Sim's own) forces one. The
+boot hands its choice to mksimdevice (sim.env's `X86SIM_BRIDGE_USE`, beside `X86SIM_HID_USE`), which adds the Bridge's
+job only for Apple's and tells `com.x86sim.openurl` which to use (its `X86SIM_BRIDGE=apple|own|none`). Setting up Xcode
+later switches to Apple's at the next boot, without re-creating the device.
+
+x86Sim's own does what the Bridge does inside a Mac's device, through the same system services, with the Bridge's
+entitlements: `launch` through FrontBoard's open-application service with the Bridge's debug options (arguments,
+environment, stdout / stderr, wait-for-debugger, a payload URL, in the background), `terminate` through FrontBoard,
+then RunningBoard, `install` / `uninstall` through InstallCoordination, `listapps` / `get_app_container` / `appinfo`
+from LaunchServices' records, `openurl` through FrontBoard to the app that claims the scheme (http / https: Safari),
+`push` through UserNotifications, `ui` appearance / content size / contrast through UIKitServices and
+libAccessibility, `keychain reset` with `SecItemDeleteAll`, `location` with `CLSimulationManager`. Its answers have the
+Bridge path's shape, so the host side reads both the same way. `openurl` waits for the device's answer either way and
+fails (with simctl's "Simulator device failed to open <url>.") when nothing opened the URL. Input does not depend on
+the Bridge (protocols/SIMHID.md). Known differences (iOS 27.2): x86Sim's own opens a URL in whatever app claims its
+scheme, so `prefs:` opens Settings where Apple's Bridge refuses it (LaunchServices error 115); errors are otherwise the
+Bridge's (an unclaimed scheme: LSApplicationWorkspaceErrorDomain 115, a missing app: NSPOSIXErrorDomain 3, a push to an
+app without notification permission: UNErrorDomain 2003, a content-available-only push: UNErrorDomain 1401).
+
+## The Bridge's client
 
 On a Mac, CoreSimulatorService is the Bridge's client: `-[SimDevice launchApplicationWithID:options:pid:error:]` and
 the other simctl operations call CoreSimulator.framework's `host_support_mig_*` stubs. Here `host/openurl/bridge.m`
 (inside the device, the `com.x86sim.openurl` job) is that client for `x86sim ctl simctl` (core `simctl.rs`), `x86sim test` (core `xctest/`),
-`x86sim ctl devctl` (core `devctl.rs`, `openurl.rs`) and the launcher; their requests (`launch`, `terminate`, `container`, `listapps`, `push`, `location`, `ui`, `keychain`,
+`x86sim ctl devctl` (core `devctl.rs`, `openurl.rs`) and the launcher; their requests (`launch`, `terminate`, `container`, `listapps`, `push`, `openurl`, `location`, `ui`, `keychain`,
 `install` / `uninstall` / URL lines) keep their names and answers, and `{"cmd": "bridge", "routine": R, "strings": [],
 "ints": [], "object": {}}` is a raw call.
 

@@ -131,12 +131,26 @@ pub fn aot_after_removal(dev: &Path, jc: &Path) -> Option<String> {
 fn install_app(dev: &Path, app: &Path) -> Result<String> {
     let base = app.file_name().context("no app name")?.to_string_lossy().into_owned();
     let data = dev.join("data");
-    let stage = data.join("tmp/x86sim-install");
+    // a directory of its own for each install: two installs of apps with the same name (two flavors' Runner.app) never
+    // share a staged path, so the answer matched is this install's and its bundle id is this app's (NSBundle, in
+    // openurl's bridge.m / own.m, keeps the first bundle it opened at a path and answered with the first app's id)
+    let dir = format!("tmp/x86sim-install/{}", crate::simctl::rand_hex(8));
+    let stage = data.join(&dir);
     std::fs::create_dir_all(&stage)?;
-    let _ = std::fs::remove_dir_all(stage.join(&base));
-    let st = Command::new("cp").arg("-a").arg(app).arg(&stage).status()?;
-    anyhow::ensure!(st.success(), "copying {} into the device failed", app.display());
-    let answer = line_request(&data, &format!("install tmp/x86sim-install/{base}"), |l| l.starts_with("install ") && l.contains(&base), 120)?;
+    let _ = std::fs::remove_dir_all(data.join("tmp/x86sim-install").join(&base));
+    let st = Command::new("cp").arg("-a").arg(app).arg(&stage).status();
+    if !st.as_ref().is_ok_and(|s| s.success()) {
+        let _ = std::fs::remove_dir_all(&stage);
+        anyhow::bail!("copying {} into the device failed", app.display());
+    }
+    let res = line_request(&data, &format!("install {dir}/{base}"), |l| l.starts_with("install ") && l.contains(&format!("{dir}/{base}")), 120);
+    // #317: the staged copy goes once installd answered (ok or failed: it copied it or gave up), so
+    // data/tmp/x86sim-install does not accumulate. Not on our timeout: the bridge may still be installing from it (it
+    // waits up to 300 s); a pool reset sweeps what is left (pool.rs sweep_temp_leaks).
+    if !matches!(&res, Err(e) if e.to_string().starts_with("no answer in")) {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    let answer = res?;
     let Some((jc, mode)) = app_aot_jc(dev) else { return Ok(answer) };
     // the installed copy: the newest container holding it
     let Some(inst) = std::fs::read_dir(data.join("Containers/Bundle/Application"))?

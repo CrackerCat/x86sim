@@ -22,9 +22,11 @@ Its pages:
   it. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
   (copied or saved).
   Its Simulate section sets appearance, text size, Increase Contrast, fidelity and the hardware keyboard, and erases
-  or clones the device. Further folds hold Share, Web Inspector, Network (an app's requests), Accessibility, a CPU
-  profile, sound and the stream's quality; Advanced has the device's boot settings (graphics, background services,
-  memory cap, GPU helper sharing, extra environment), its paths and ids, and app install. The overview says which
+  or clones the device. Location sets the simulated location (as `x86sim location`): a place (latitude, longitude, or a
+  map link with it), one of Apple's scenarios, or a route between places at a speed. Further folds hold Share, Web
+  Inspector, Network (an app's requests), Accessibility, a CPU profile, sound and the stream's quality; Advanced has
+  the device's boot settings (graphics, background services, memory cap, GPU helper sharing, extra environment), its
+  paths and ids, and app install. The overview says which
   GPU a running device renders on and whether its GPU buffers are shared or copied
   ([METAL.md](METAL.md#how-buffers-reach-the-gpu)). Screenshots and recordings are saved by the browser.
 - **Screens**: a device is drawn with a plain bezel and the corner radius of its device type. An iPhone Duo shows
@@ -206,15 +208,17 @@ x86sim pool down --delete
   (MCP `wait_s`) and none free, a member that is off is booted for it; `--booted-only` (MCP `booted_only`) never
   does, and waits for a booted one. `--json` also gives the member's folder (`id`) and `path`.
 - **Polling**: `pool status` reads only its own members' processes, and a device process's memory (PSS) read in
-  the last 12 s by any x86sim command is reused, so CI workers polling for a free device cost little; it answers an
+  the last 12 s by any x86sim command is reused (longer on a host with many device processes: the hub and a long-running
+  command keep their PSS reads under ~2% of a core, re-reading each process every 12 s to 2 min and following its
+  resident size in between), so CI workers polling for a free device cost little; it answers an
   error after 60 s rather than hang. Installs return once installd has the app; its pre-translation runs in the
   background, one image per batch of installs ([ARCHITECTURE.md](ARCHITECTURE.md#pre-translation-toolslauncher-x86sim-aot),
   `X86SIM_APP_AOT`).
 - **Hung devices**: a device whose SpringBoard stops answering (its simax reader, asked on SpringBoard's main
   thread, silent for 3 checks in a row over 10 s or more) shows `hung` in `pool status` and `"hung": true` in MCP
   `phones_list`; it is not handed out, and a free one is restarted (an `apps` reset of a hung device restarts it).
-- **Input**: a device counts as booted only once its input answers too (host/indigohid's socket, Apple's
-  SimulatorHID registered; `x86sim wait home` waits for it as well). The boot watch restarts a device whose input
+- **Input**: a device counts as booted only once its input answers too (host/indigohid's socket with Apple's
+  SimulatorHID registered, or x86Sim's own SimulatorHID's socket without Xcode's parts; `x86sim wait home` waits for it as well). The boot watch restarts a device whose input
   has not come up 60 s after its home screen (`A64_INPUT_WAIT`), once per 10 minutes.
 - **Fast creation**: members are clones of `<pool>-template`, a device of the pool's model booted once and stopped,
   copied with `cp --reflink=auto` (instant and sharing disk on btrfs / XFS) and given their own paths and UDID. A
@@ -237,6 +241,40 @@ x86sim pool down --delete
   `<pool>-watch-template`: the phone's watchOS version, the newest model). `pool take --paired-watch` (MCP
   `phone_take paired_watch=true`) hands out a phone whose watch is booted too, and prints the watch on a second line;
   a pool without watches makes one for the phone taken. Release, reset and `down` act on both.
+- **Feature sets** (`pool up --preset lean|minimal|full`): applied when the template is made, so an existing pool
+  keeps its set (re-make it with `pool down --delete`; a device's set is also on its hub page, `Feature set`, and in
+  MCP `features_preset`). Each set turns parts of iOS off at boot (`cli/libexec/arm64/features-def.json`):
+
+  | Feature | full | lean | minimal | Off means |
+  |---|---|---|---|---|
+  | Wallpaper (PosterBoard, MercuryPoster) | off | off | off | a still snapshot of the wallpaper |
+  | Widgets (chronod) | off | off | off | no home screen widgets |
+  | Search (the Spotlight UI; its index, searchd and corespotlightservice, stays while Files is on: off only in minimal) | on | off | off | search shows nothing |
+  | Siri (Campo, Siri's daemons; not assistantd) | on | off | off | Siri doesn't open |
+  | Home (homed) | on | off | off | HMHomeManager never reports its homes |
+  | Game Center (gamed) | on | off | off | GKLocalPlayer sign-in fails at once (GKError 6) |
+  | App marketplaces (managedappdistributiond) | on | off | off | AppDistributor fails at once |
+  | Maps, Photos, Files, Location | on | on | off | those apps and services fail |
+
+  Lean is meant for headless test pools: what it turns off is either UI a test of another app never sees, or a
+  service only its own API asks for (HomeKit, Game Center, MarketplaceKit: Apple's simulator answers them, x86Sim
+  without them answers an error or nothing). Kept on in every set, on purpose:
+  - **assistantd**: the keyboard's (dictation availability). Without it the app's main thread spins at the first
+    text field tap and no keyboard comes up, so UI tests that type would hang.
+  - **sharingd**: the share sheet (UIActivityViewController's activities). Started at boot to prime its extension
+    cache; without it the sheet is an empty card. Its idle cost is small (~41 MB, ~0.006 core a phone measured).
+  - **iconservicesagent, diagnosticd**: part of the minimal job set every boot needs. Icons (SpringBoard, Settings,
+    app icons) come from iconservicesagent; without diagnosticd (and cloudd) securityd busy-retries their lookups
+    (~1.9 cores idle), and `log stream`, OSLogStore and XCTest's launch metrics read the live log from it (its CPU
+    under XCUITest follows what streams from it, as on a Mac).
+  - **MercuryPosterExtension** runs although the wallpaper is off on a boot that has no wallpaper snapshot for its
+    screen (a phone made from another model's data): that boot renders and saves one, later boots don't run it
+    (its boot log, `$X86SIM_SCRATCH/launcher-boot-<device>.log`, says "PosterBoard runs this boot to make one"). A
+    pool's clones copy their template's snapshot. A lean phone that runs it at every boot is a bug to report with
+    that log (issue #308 saw it on 5 of 22 phones); it is not stopped, as SpringBoard needs it at every wake and unlock
+    while it hosts it.
+  - **managedappdistributiond** with the feature on restarts every ~10 s after an app install, as in Apple's simulator
+    (~0.15 s of CPU each time): lean turns it off for pools that install all day.
 - `--pool NAME` keeps several pools (one model each). The hub's Devices page shows each pool and can release a
   device; the MCP tools are `pool_status`, `phone_take` and `phone_release`.
 

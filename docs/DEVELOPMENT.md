@@ -31,7 +31,7 @@ design, see [ARCHITECTURE.md](ARCHITECTURE.md), which also has the map of all do
 cli/        x86sim front end (a link to the x86sim binary); cli/libexec: repos.sh (cli/libexec/arm64: the features
             list, placement tables and shipped pre-translate training); cli/lib: configuration and device types
 host/       simulator-side code (Mach-O, run inside Darling): simhost (x86_64), arm64host, and arm64 builds under
-            host/<name>/arm64 (iOS), arm64-tvos, arm64-watchos, arm64-xros of simfb, indigohid, simaudio, simax (the
+            host/<name>/arm64 (iOS), arm64-tvos, arm64-watchos, arm64-xros of simfb, indigohid, simhid, simaudio, simax (the
             accessibility reader), simnet (network capture), iosurfaced, metalhostd (+ vkmtl), fpsim2host, fseventsd,
             netconfig, nisimhost, openurl, mmhost, pairsimhost, coremlc, ideagent (XCTest's IDE session), simswt
             (Swift Testing's events), xcrt, simshim/{compat,diag}

@@ -565,8 +565,21 @@ pub fn opt_in_ksm() -> bool {
 
 /// Whether `cp --reflink` really reflinks where phones live (btrfs, XFS): tried on a small file in var/pool
 pub fn reflink_supported() -> bool {
+    // #308: kept a while (the hub's pools page asks for the pools' status every 3 s; each probe was a `cp`)
+    static LAST: std::sync::Mutex<Option<(PathBuf, std::time::Instant, bool)>> = std::sync::Mutex::new(None);
     let d = dir();
-    let _ = std::fs::create_dir_all(&d);
+    if let Some((p, t, ok)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *p == d && t.elapsed() < Duration::from_secs(600) {
+            return *ok;
+        }
+    }
+    let ok = reflink_probe(&d);
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((d, std::time::Instant::now(), ok));
+    ok
+}
+
+fn reflink_probe(d: &Path) -> bool {
+    let _ = std::fs::create_dir_all(d);
     let (a, b) = (d.join(".reflink-probe"), d.join(".reflink-probe2"));
     let _ = std::fs::write(&a, b"x");
     let ok = Command::new("cp").args(["--reflink=always"]).arg(&a).arg(&b).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
@@ -1415,11 +1428,68 @@ pub fn reset_worker(pool: &str, id: &str, mode: &str, apps_at_take: &[String], w
     r
 }
 
-/// What a lease may leave on a phone besides its apps: its orientation (portrait again; #293: a run ended in landscape
-/// and every launch of the next lease was sideways) and its appearance (the template's, light unless it was made
-/// dark). An iPhone or iPad only (the others have neither). The appearance is set on one that is off too (at its next
-/// boot).
+/// #317: sweep uncleaned XCTest attachments (`com.apple.testmanagerd/tmp/Attachments/*`) and stale install staging
+/// (`data/tmp/x86sim-install/*`, `data/tmp/NSIRD_installd_*`) left behind by a completed lease. x86sim test collects
+/// its attachments on the host (libsimshim, X86SIM_XCTEST_ATTACHMENTS), never from testmanagerd's container. A
+/// directory on the way that is a symlink is not followed (only what is in the device's data dir goes).
+fn sweep_temp_leaks(dev: &Path, say: &dyn Fn(&str)) -> usize {
+    let data = dev.join("data");
+    let mut removed = 0usize;
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let rm_entry = |p: &Path| -> bool {
+        if real_dir(p) {
+            std::fs::remove_dir_all(p).is_ok()
+        } else {
+            std::fs::remove_file(p).is_ok()
+        }
+    };
+    if let Ok(rd) = std::fs::read_dir(data.join("Containers/Data/InternalDaemon")) {
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            let meta = dir.join(".com.apple.mobile_container_manager.metadata.plist");
+            let att = dir.join("tmp/Attachments");
+            if !(real_dir(&dir) && real_dir(&dir.join("tmp")) && real_dir(&att)) {
+                continue;
+            }
+            let id = plist::Value::from_file(&meta).ok().and_then(|v| v.into_dictionary()?.get("MCMMetadataIdentifier")?.as_string().map(str::to_string));
+            if id.as_deref() != Some("com.apple.testmanagerd") {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&att) {
+                for f in files.flatten() {
+                    if rm_entry(&f.path()) {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    let (tmp, stage) = (data.join("tmp"), data.join("tmp/x86sim-install"));
+    if real_dir(&tmp) && real_dir(&stage) {
+        for ent in std::fs::read_dir(&stage).into_iter().flatten().flatten() {
+            if rm_entry(&ent.path()) {
+                removed += 1;
+            }
+        }
+    }
+    if real_dir(&tmp) {
+        for ent in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+            if ent.file_name().to_string_lossy().starts_with("NSIRD_installd_") && rm_entry(&ent.path()) {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        say(&format!("swept {removed} temp leak item(s) (testmanagerd attachments / install staging)"));
+    }
+    removed
+}
+
+/// What a lease may leave on a phone besides its apps: leaked XCTest/install temp files (#317), its orientation
+/// (portrait again; #293: a run ended in landscape and every launch of the next lease was sideways) and its appearance
+/// (the template's, light unless it was made dark). Orientation and appearance are iOS/iPadOS only.
 fn tidy(d: &Instance, tpl: Option<&Instance>, say: &dyn Fn(&str)) {
+    sweep_temp_leaks(&d.dir, say);
     if d.platform != "ios" {
         return;
     }
@@ -1628,8 +1698,10 @@ pub fn status(pool: &str) -> Result<PoolStatus> {
     check_name(pool)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let p = pool.to_string();
+    // the caller's page poll (instance::showing) holds in the thread too
+    let showing = instance::is_showing();
     std::thread::Builder::new().name("pool-status".into()).spawn(move || {
-        let _ = tx.send(status_now(&p));
+        let _ = tx.send(if showing { instance::showing(|| status_now(&p)) } else { status_now(&p) });
     })?;
     match rx.recv_timeout(STATUS_TIMEOUT) {
         Ok(r) => r,
@@ -1648,7 +1720,7 @@ fn status_now(pool: &str) -> Result<PoolStatus> {
     let t = now() as i64;
     let holds = queue::with(|q| q.holds.clone()).unwrap_or_default();
     let hold = |m: &Member| holds.get(&hold_key(&m.id)).filter(|_| m.lease.as_ref().is_some_and(|l| l.held));
-    let boots = crate::boot::boots();
+    let boots = crate::boot::boots_seen();
     // a running member started by another x86Sim version, or from files an update removed (#296)
     let stale = |m: &Member| lv.get(&m.id).filter(|s| s.state != "off").and_then(|s| crate::update::stale_phone(&boots, &s.path));
     let members: Vec<MemberStatus> = st
@@ -2030,5 +2102,55 @@ mod tests {
         assert!(check_name("wt-pool").is_ok());
         assert!(check_name("../x").is_err());
         assert!(check_name("").is_err());
+    }
+
+    /// #317: sweep_temp_leaks removes com.apple.testmanagerd attachments and stale install staging without touching
+    /// other daemon containers or unrelated tmp dirs
+    #[test]
+    fn sweep_temp_leaks_cleans_testmanagerd_and_install_staging() {
+        let t = std::env::temp_dir().join(format!("x86sim-pool-leak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let tm = t.join("data/Containers/Data/InternalDaemon/UUID-TM");
+        let other = t.join("data/Containers/Data/InternalDaemon/UUID-OTHER");
+        std::fs::create_dir_all(tm.join("tmp/Attachments")).unwrap();
+        std::fs::create_dir_all(other.join("tmp/Attachments")).unwrap();
+        let meta = |d: &Path, id: &str| {
+            let mut m = plist::Dictionary::new();
+            m.insert("MCMMetadataIdentifier".into(), id.into());
+            plist::Value::Dictionary(m).to_file_binary(d.join(".com.apple.mobile_container_manager.metadata.plist")).unwrap();
+        };
+        meta(&tm, "com.apple.testmanagerd");
+        // a container whose identifier only contains the name is not testmanagerd's
+        meta(&other, "com.apple.testmanagerd.other");
+        std::fs::write(tm.join("tmp/Attachments/shot-1"), b"png").unwrap();
+        std::fs::write(other.join("tmp/Attachments/keep-1"), b"keep").unwrap();
+        // a link in a container (to a dir outside the device) is removed as a link, never followed
+        let outside = t.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, tm.join("tmp/Attachments/link")).unwrap();
+        // testmanagerd's container whose tmp is a link: not swept
+        let linked = t.join("data/Containers/Data/InternalDaemon/UUID-LINKED");
+        std::fs::create_dir_all(outside.join("Attachments")).unwrap();
+        std::fs::write(outside.join("Attachments/keep-2"), b"keep").unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        meta(&linked, "com.apple.testmanagerd");
+        std::os::unix::fs::symlink(&outside, linked.join("tmp")).unwrap();
+        std::fs::create_dir_all(t.join("data/tmp/x86sim-install/Foo.app")).unwrap();
+        std::fs::write(t.join("data/tmp/x86sim-install/Foo.app/bin"), b"app").unwrap();
+        std::fs::create_dir_all(t.join("data/tmp/NSIRD_installd_abc123")).unwrap();
+        std::fs::create_dir_all(t.join("data/tmp/com.apple.backboardd")).unwrap();
+
+        let n = sweep_temp_leaks(&t, &|_| {});
+        assert_eq!(n, 4);
+        assert!(tm.join("tmp/Attachments").is_dir());
+        assert!(!tm.join("tmp/Attachments/shot-1").exists());
+        assert!(std::fs::symlink_metadata(tm.join("tmp/Attachments/link")).is_err());
+        assert!(outside.join("keep").exists() && outside.join("Attachments/keep-2").exists());
+        assert!(other.join("tmp/Attachments/keep-1").exists());
+        assert!(!t.join("data/tmp/x86sim-install/Foo.app").exists());
+        assert!(!t.join("data/tmp/NSIRD_installd_abc123").exists());
+        assert!(t.join("data/tmp/com.apple.backboardd").is_dir());
+        let _ = std::fs::remove_dir_all(&t);
     }
 }

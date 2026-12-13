@@ -2,6 +2,10 @@
 //! layout: docs/protocols/SIMFB.md and host/simfb/simfb.c). Frames are BGRA; `latest` copies the newest slot and checks
 //! its seq afterwards (torn read -> None). `wait` sleeps on the header's seq word with a futex (version-2 rings). The
 //! fallback is the framebuffer.bgra dump ({w, h, stride, seq} u32 + rows) simfb writes every 2 s ([`latest_frame`]).
+//!
+//! The seq words simfb writes while a reader copies (the header's seq and latest, a slot record's seq) are read as
+//! atomics, the slot's seq again after an acquire fence once its pixels are copied (a seqlock): read as plain bytes of
+//! a `&[u8]`, the compiler may take the slice for unchanging and reuse the first read for the check.
 use memmap2::{Mmap, MmapMut};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -84,6 +88,10 @@ impl Frame {
     }
 }
 
+/// The longest a caller may wait for a fresh frame (Ring::latest_since): the hub's ?fresh=, MCP's fresh and the CLI's
+/// --fresh=MS all go through it, so a caller cannot hold a hub connection thread for longer (GitHub #309 review)
+pub const FRESH_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Ring {
     pub path: PathBuf,
     mm: Option<Mmap>,
@@ -108,6 +116,22 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 }
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+/// A u64 simfb stores atomically (a seq), read with acquire: what simfb wrote before storing it is visible after
+fn seq_at(b: &[u8], o: usize) -> u64 {
+    assert!(o.is_multiple_of(8) && o + 8 <= b.len());
+    // SAFETY: an aligned u64 inside the mapping (pages are 4 KiB aligned); simfb writes it with atomic stores
+    unsafe { (*(b.as_ptr().add(o) as *const std::sync::atomic::AtomicU64)).load(std::sync::atomic::Ordering::Acquire) }
+}
+/// The header's latest slot (a u32 simfb stores atomically), read with acquire
+fn latest_at(b: &[u8]) -> usize {
+    // SAFETY: offset 40 of the 4 KiB header, aligned
+    unsafe { (*(b.as_ptr().add(40) as *const std::sync::atomic::AtomicU32)).load(std::sync::atomic::Ordering::Acquire) as usize }
+}
+/// After a slot's pixels were read: its seq now (the reads are ordered before it)
+fn seq_after(b: &[u8], o: usize) -> u64 {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    seq_at(b, o)
 }
 
 impl Ring {
@@ -156,8 +180,8 @@ impl Ring {
     /// After a stamp: if simfb holds a newer present, wait for it to be published (stamp first: the hold ends on it).
     fn take_held(&mut self) {
         let Some(mm) = self.mm.as_ref() else { return };
-        if u64_at(mm, HELD_AT) == 1 {
-            let seq = u64_at(mm, 32);
+        if seq_at(mm, HELD_AT) == 1 {
+            let seq = seq_at(mm, 32);
             self.wait(seq, HELD_WAIT);
         }
     }
@@ -184,7 +208,7 @@ impl Ring {
             return 0;
         }
         self.stamp();
-        u64_at(self.mm.as_ref().unwrap(), 32)
+        seq_at(self.mm.as_ref().unwrap(), 32)
     }
 
     /// Every slot's record that holds a frame: (seq, time_ns, age_us), in slot order
@@ -218,13 +242,13 @@ impl Ring {
         let nslots = u32_at(mm, 8) as usize;
         let slot_bytes = u32_at(mm, 12) as usize;
         for _ in 0..4 {
-            let seq = u64_at(mm, 32);
-            let latest = u32_at(mm, 40) as usize;
+            let seq = seq_at(mm, 32);
+            let latest = latest_at(mm);
             if seq == 0 || latest >= nslots {
                 return None;
             }
             let o = 64 + 32 * latest;
-            let sseq = u64_at(mm, o);
+            let sseq = seq_at(mm, o);
             let t_ns = u64_at(mm, o + 8);
             let (w, h, stride) = (u32_at(mm, o + 16), u32_at(mm, o + 20), u32_at(mm, o + 24));
             if sseq == 0 || (stride as usize) * (h as usize) > slot_bytes {
@@ -236,7 +260,7 @@ impl Ring {
                 return None;
             }
             let bgra = mm[base..end].to_vec();
-            if u64_at(mm, o) == sseq {
+            if seq_after(mm, o) == sseq {
                 return Some(Frame { w, h, stride, seq: sseq, t_ns, bgra });
             }
         }
@@ -257,12 +281,12 @@ impl Ring {
         }
         let nslots = u32_at(mm, 8) as usize;
         let slot_bytes = u32_at(mm, 12) as usize;
-        let latest = u32_at(mm, 40) as usize;
-        if u64_at(mm, 32) == 0 || latest >= nslots {
+        let latest = latest_at(mm);
+        if seq_at(mm, 32) == 0 || latest >= nslots {
             return None;
         }
         let o = 64 + 32 * latest;
-        let sseq = u64_at(mm, o);
+        let sseq = seq_at(mm, o);
         let (w, h, stride) = (u32_at(mm, o + 16), u32_at(mm, o + 20), u32_at(mm, o + 24));
         let base = HDR + latest * slot_bytes;
         let end = base + stride as usize * h as usize;
@@ -271,12 +295,27 @@ impl Ring {
         }
         let fr = Frame { w, h, stride, seq: sseq, t_ns: u64_at(mm, o + 8), bgra: Vec::new() };
         let r = f(&fr, &mm[base..end]);
-        (u64_at(mm, o) == sseq).then_some(r)
+        (seq_after(mm, o) == sseq).then_some(r)
+    }
+
+    /// The newest frame, waiting up to `timeout` for one published after `seq0` (a [`Ring::seq`] taken when the
+    /// caller was asked for a frame) if there is none yet. The frame's own seq tells which it got: newer than `seq0`
+    /// is a frame published after the request; not newer, none came in time (a still screen publishes nothing, or
+    /// what was asked for has not drawn yet).
+    pub fn latest_since(&mut self, seq0: u64, timeout: Duration) -> Option<Frame> {
+        if self.seq() <= seq0 {
+            // capped: the wait comes from callers (the hub's ?fresh=, MCP, the CLI), and a still screen publishes no
+            // frame, so an uncapped wait held a hub connection thread for as long as the caller asked
+            self.wait(seq0, timeout.min(FRESH_MAX));
+        }
+        self.latest()
     }
 
     /// Blocks until seq differs from `seq`, the ring is recreated, or `timeout` passes.
     pub fn wait(&mut self, seq: u64, timeout: Duration) -> u64 {
-        let end = Instant::now() + timeout;
+        let now = Instant::now();
+        // (a timeout past what Instant can hold: as long as it can, not a panic)
+        let end = now.checked_add(timeout).unwrap_or_else(|| now + Duration::from_secs(86400 * 365));
         loop {
             let cur = self.seq();
             if cur != seq || self.mm.is_none() {
@@ -415,6 +454,211 @@ mod tests {
         std::fs::remove_file(&t).unwrap();
         let d = super::parse_dump(&[2, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 5, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!((d.w, d.h, d.stride, d.seq, d.bgra.len()), (2, 1, 8, 5, 8));
+    }
+
+    /// simfb's publish (host/simfb/simfb.c dump) on a mapped ring: the next slot's seq zeroed, its pixels written,
+    /// then its seq, the header's latest and seq. Every byte of frame n is `fill(n)`.
+    struct Writer {
+        m: memmap2::MmapMut,
+        slot_bytes: usize,
+        n: u64,
+    }
+    fn fill(n: u64) -> u8 {
+        (n % 251) as u8 + 1
+    }
+    impl Writer {
+        const NSLOTS: usize = 3;
+        fn new(path: &std::path::Path, w: u32, h: u32) -> Writer {
+            let stride = w * 4;
+            let slot_bytes = ((stride * h) as usize + 4095) & !4095;
+            let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).unwrap();
+            f.set_len((4096 + Self::NSLOTS * slot_bytes) as u64).unwrap();
+            let mut m = unsafe { memmap2::MmapMut::map_mut(&f).unwrap() };
+            for (o, v) in [(4usize, 3u32), (8, Self::NSLOTS as u32), (12, slot_bytes as u32), (16, w), (20, h), (24, stride)] {
+                m[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for i in 0..Self::NSLOTS {
+                let o = 64 + 32 * i;
+                for (k, v) in [(16usize, w), (20, h), (24, stride)] {
+                    m[o + k..o + k + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            m[0..4].copy_from_slice(b"SFBR");
+            Writer { m, slot_bytes, n: 0 }
+        }
+        fn a64(&self, o: usize) -> &std::sync::atomic::AtomicU64 {
+            unsafe { &*(self.m.as_ptr().add(o) as *const std::sync::atomic::AtomicU64) }
+        }
+        fn a32(&self, o: usize) -> &std::sync::atomic::AtomicU32 {
+            unsafe { &*(self.m.as_ptr().add(o) as *const std::sync::atomic::AtomicU32) }
+        }
+        fn publish(&mut self) {
+            use std::sync::atomic::{fence, Ordering::*};
+            let slot = (self.a32(40).load(Relaxed) as usize + 1) % Self::NSLOTS;
+            let rec = 64 + 32 * slot;
+            self.a64(rec).store(0, Relaxed);
+            fence(Release);
+            self.n += 1;
+            let base = 4096 + slot * self.slot_bytes;
+            let len = self.slot_bytes;
+            // volatile, row by row as a memcpy would (the compiler may not sink these stores past the seq store)
+            let p = unsafe { self.m.as_mut_ptr().add(base) };
+            for i in 0..len {
+                unsafe { p.add(i).write_volatile(fill(self.n)) };
+            }
+            self.a64(rec).store(self.n, Release);
+            self.a32(40).store(slot as u32, Release);
+            self.a64(32).store(self.n, Release);
+        }
+        /// simfb's idle trim (ring_trim_tick): the slots but the latest given back (zero pages), their records'
+        /// seq zeroed first so a reader still on one finds it rewritten
+        fn trim(&mut self) {
+            use std::sync::atomic::{fence, Ordering::*};
+            let latest = self.a32(40).load(Relaxed) as usize;
+            for k in (0..Self::NSLOTS).filter(|&k| k != latest) {
+                self.a64(64 + 32 * k).store(0, Relaxed);
+                fence(SeqCst);
+                let base = 4096 + k * self.slot_bytes;
+                self.m[base..base + self.slot_bytes].fill(0);
+            }
+        }
+    }
+
+    /// A reader still on a slot that simfb then trims (two publishes and 1.5 s idle later) gets None, not zeros
+    #[test]
+    fn trimmed_slot_reads_as_torn() {
+        let dir = std::env::temp_dir().join(format!("x86sim-ring-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trim.ring");
+        let mut w = Writer::new(&path, 8, 4);
+        w.publish();
+        let mut r = super::Ring::new(&path);
+        let got = r.latest_with(|f, px| {
+            assert_eq!(f.seq, 1);
+            w.publish();
+            w.trim();
+            px.iter().all(|&b| b == fill(1))
+        });
+        assert_eq!(got, None);
+        assert_eq!(r.latest().map(|f| (f.seq, f.bgra.iter().all(|&b| b == fill(2)))), Some((2, true)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A writer publishing as fast as it can while readers copy (`latest`) and read in place (`latest_with`, slowly,
+    /// so the writer laps them): every frame a reader gets is whole (one frame's bytes, matching its seq) and no
+    /// reader ever gets a frame older than one it already had.
+    #[test]
+    fn no_torn_frames_under_a_fast_writer() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("x86sim-ring-hammer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hammer.ring");
+        let mut w = Writer::new(&path, 64, 16);
+        w.publish();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (got, torn) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let readers: Vec<_> = (0..4)
+            .map(|k| {
+                let (path, stop, got, torn) = (path.clone(), stop.clone(), got.clone(), torn.clone());
+                std::thread::spawn(move || {
+                    let mut r = super::Ring::new(&path);
+                    let mut last = 0u64;
+                    while !stop.load(Relaxed) {
+                        let f = if k % 2 == 0 {
+                            r.latest().map(|f| (f.seq, f.bgra.iter().all(|&b| b == fill(f.seq))))
+                        } else {
+                            r.latest_with(|f, px| {
+                                let mut ok = true;
+                                for (i, &b) in px.iter().enumerate() {
+                                    ok &= std::hint::black_box(b) == fill(f.seq);
+                                    if i % 1024 == 0 {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                (f.seq, ok)
+                            })
+                        };
+                        let Some((seq, whole)) = f else { continue };
+                        got.fetch_add(1, Relaxed);
+                        if !whole || seq < last {
+                            torn.fetch_add(1, Relaxed);
+                        }
+                        last = seq;
+                    }
+                })
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(1500) {
+            w.publish();
+        }
+        stop.store(true, Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (got, torn) = (got.load(Relaxed), torn.load(Relaxed));
+        assert!(got > 100, "readers got {got} frames");
+        assert_eq!(torn, 0, "{torn} of {got} frames read were torn or older than one read before ({} published)", w.n);
+    }
+
+    /// latest_since caps the wait at FRESH_MAX (a caller's huge timeout must not hold a hub thread); wait takes any
+    /// timeout without overflowing
+    #[test]
+    fn fresh_wait_is_capped_and_never_overflows() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("x86sim-ring-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cap.ring");
+        let mut w = Writer::new(&path, 8, 4);
+        w.publish();
+        let mut r = super::Ring::new(&path);
+        let s0 = r.seq();
+        // a still screen and a huge timeout (?fresh=18446744073709551615): back after FRESH_MAX, no panic
+        let t0 = Instant::now();
+        assert!(r.latest_since(s0, Duration::from_millis(u64::MAX)).is_some());
+        let took = t0.elapsed();
+        assert!(took >= super::FRESH_MAX && took < super::FRESH_MAX + Duration::from_secs(5), "{took:?}");
+        // wait itself with Duration::MAX returns at once when seq already differs (and does not overflow Instant)
+        assert_eq!(r.wait(s0 + 1, Duration::MAX), s0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// latest_since: a frame published after the request when one comes in time, else the newest (not newer)
+    #[test]
+    fn latest_since_waits_for_a_newer_frame() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("x86sim-ring-since-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("since.ring");
+        let mut w = Writer::new(&path, 8, 4);
+        w.publish();
+        let mut r = super::Ring::new(&path);
+        let s0 = r.seq();
+        assert_eq!(s0, 1);
+        // nothing new: the newest frame after the timeout, not newer than the request
+        let t0 = Instant::now();
+        let f = r.latest_since(s0, Duration::from_millis(150)).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(140));
+        assert_eq!(f.seq, s0);
+        // a frame published 100 ms after the request: that one, well before the timeout
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            w.publish();
+            w
+        });
+        let t0 = Instant::now();
+        let f = r.latest_since(s0, Duration::from_secs(5)).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(4));
+        assert_eq!((f.seq, f.bgra.iter().all(|&b| b == fill(2))), (2, true));
+        // already newer than the request: no wait
+        let mut w = t.join().unwrap();
+        w.publish();
+        let t0 = Instant::now();
+        assert_eq!(r.latest_since(s0, Duration::from_secs(5)).unwrap().seq, 3);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn decode(png: &[u8]) -> (u32, u32, Vec<u8>) {

@@ -50,6 +50,11 @@ device wins over the device's setting.
 Check what a running device got: `systemctl --user show x86sim-<pid>.scope -p MemoryMax -p CPUQuotaPerSecUSec`
 (the scope's name is in `systemctl --user list-units 'x86sim-*'`).
 
+The GPU helper (mtlvk) that the devices on one GPU share runs in a scope of its own, `x86sim-mtlvk<gpu>-*.scope`
+under `x86sim.slice`: its memory counts toward `X86SIM_TOTAL_MEM_MAX` but never toward one device's `mem_max`, so
+one device reaching its cap cannot take Metal from the others (issue #307). Without a systemd user manager it runs
+where the boot that started it runs.
+
 The device's state dir keeps its scope's name (`var/run-a64-NAME/scope`) until x86Sim stops it. A device found off with
 it still there died another way: when the user journal says the kernel's OOM killer killed processes in that scope,
 `phones_list` (`oom`) and every tool that finds the device off say when, which process, and whether the host ran out of

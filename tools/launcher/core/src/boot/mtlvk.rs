@@ -86,24 +86,94 @@ pub fn stop_all(state: &Path, own_prefix: Option<&Path>) {
     }
 }
 
+/// The processes of one phone that its boot moves into its scope carry these (container::join_scope): the helper,
+/// which serves every phone, never gets them.
+const PHONE_VARS: [&str; 6] = ["A64_DEVICE", "X86SIM_DEVICE", "DPREFIX", "A64_DPREFIX", "__mldr_sockpath", "SIMULATOR_UDID"];
+
 /// Starts a helper on `base`.sock (log appended or new), not as this process's child: a stop that ends an earlier
 /// boot's children must not take a helper other phones started sharing. Waits up to 5 s for its socket. It gets the
 /// boot's environment without the device's own variables: it belongs to no one phone, and with A64_DEVICE the phone
 /// that started it looked booted for as long as any phone rendered through it (devlife::boot_processes, #293).
+///
+/// Issue #307: it runs in a systemd scope of its own (x86sim-mtlvk<key>-*, under x86sim.slice: counted in
+/// X86SIM_TOTAL_MEM_MAX, never in one phone's X86SIM_MEM_MAX). In the scope of the phone that started it, its shared
+/// memory (~4.8 GB after hours of drawing for 20 phones) filled that phone's 6 GB cap, and the OOM kill took Metal from
+/// every phone on the computer. Without a systemd user manager it runs where the boot runs, as before. Call it with
+/// the helper's lock held (`lock`).
 pub fn start(bin: &Path, base: &Path, env: &[(String, String)], append_log: bool) -> Option<u32> {
+    let shared: Vec<_> = env.iter().filter(|(k, _)| !PHONE_VARS.contains(&k.as_str())).cloned().collect();
+    let in_scope = crate::sim::user_systemd();
+    let pid = spawn(bin, base, &shared, append_log, in_scope).or_else(|| if in_scope { spawn(bin, base, &shared, true, false) } else { None })?;
+    Some(pid)
+}
+
+/// One try of `start`: in a scope of its own when `in_scope`. None when it did not come up (a scope systemd refused).
+fn spawn(bin: &Path, base: &Path, env: &[(String, String)], append_log: bool, in_scope: bool) -> Option<u32> {
     let log = std::fs::OpenOptions::new().create(true).write(true).append(append_log).truncate(!append_log).open(with(base, "log")).ok()?;
-    let mut cmd = Command::new(bin);
-    let shared = env.iter().filter(|(k, _)| !matches!(k.as_str(), "A64_DEVICE" | "X86SIM_DEVICE"));
-    cmd.arg(with(base, "sock")).env_clear().envs(shared.map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(log.try_clone().ok()?).stderr(log);
+    let mut cmd = if in_scope {
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={}", unit(base)), "--slice=x86sim.slice", "--"]).arg(bin);
+        c
+    } else {
+        Command::new(bin)
+    };
+    cmd.arg(with(base, "sock")).env_clear().envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(log.try_clone().ok()?).stderr(log);
+    if in_scope {
+        // systemd-run --user reaches the user manager through these (an environment without them: no scope)
+        for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let (false, Some(v)) = (env.iter().any(|(e, _)| e == k), std::env::var_os(k)) {
+                cmd.env(k, v);
+            }
+        }
+    }
     let pid = proc::spawn_detached(&mut cmd, true, false).ok()?;
     let _ = std::fs::write(with(base, "pid"), format!("{pid}\n"));
     for _ in 0..50 {
         if with(base, "sock").exists() {
             break;
         }
+        // systemd-run that could not make the scope exits without running mtlvk
+        if in_scope && !Path::new(&format!("/proc/{pid}")).exists() {
+            tracing::warn!("mtlvk: no scope of its own ({} did not start it): running it here", unit(base));
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     Some(pid)
+}
+
+/// The helper's scope unit: x86sim-mtlvk<key>-<this pid>-<ms> (unique: an ended helper's scope may still be
+/// collected while the next one starts)
+fn unit(base: &Path) -> String {
+    let name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mtlvk".into());
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 1_000_000).unwrap_or(0);
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("x86sim-{name}-{}-{ms}", std::process::id())
+}
+
+/// The lock on the helper of `base` (`base`.lock, flock): whoever checks whether it runs and starts one holds it, so
+/// phones that see it gone at the same moment start one, not one each. Issue #307: when the helper ended under 20
+/// phones, each phone's `watch` started its own on the same socket; 20 ran, only the last to bind was reachable.
+pub struct Lock(Option<std::fs::File>);
+
+pub fn lock(base: &Path) -> Lock {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(with(base, "lock")).ok();
+    if let Some(f) = &f {
+        // SAFETY: flock on a file we own; EINTR retried
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+    }
+    Lock(f)
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        if let Some(f) = &self.0 {
+            // SAFETY: as above
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 /// Load 1: the helper comes back if it goes while the phone runs. An mtlvk that ended under a running phone (a stop
@@ -133,8 +203,8 @@ pub fn watch(bin: &Path, base: &Path, prefix: &Path, env: &[(String, String)], l
         if Proc(ds).var("X86SIM_MTLVK_SOCKET").as_deref() != Some(&*sock.to_string_lossy()) {
             return;
         }
-        // a boot of this state dir may be starting one right now
-        std::thread::sleep(Duration::from_millis(300));
+        // a boot of this state dir, or another phone's watch, may be starting one right now: it holds the lock
+        let _l = lock(base);
         if live(base).is_some() {
             continue;
         }
@@ -158,5 +228,62 @@ mod tests {
         assert_eq!(key(Some("auto"), Some("x")), "");
         assert_eq!(key(Some("cpu"), None), "-cpu");
         assert_eq!(key(Some("AB12:CD34-ef,1002:15bf"), None), "-ab12-cd3");
+    }
+
+    /// Issue #307: the helper starts without the phone's variables (no phone's join takes it into its scope), in a
+    /// systemd scope of its own when there is a user manager
+    #[test]
+    fn starts_outside_the_phone() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = std::env::temp_dir().join(format!("x86sim-mtlvk-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        // a stand-in named mtlvk: makes its socket file, then waits
+        let bin = t.join("mtlvk");
+        std::fs::write(&bin, "#!/bin/sh\ntouch \"$1\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let base = t.join("mtlvk-i0");
+        let env: Vec<(String, String)> = [("PATH", "/usr/bin:/bin"), ("DPREFIX", "/p"), ("A64_DEVICE", "/d"), ("MTLVK_DEVICE", "0")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let pid = {
+            let _l = super::lock(&base);
+            super::start(&bin, &base, &env, false).expect("started")
+        };
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let environ = String::from_utf8_lossy(&environ);
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        super::proc::kill(pid, libc::SIGKILL);
+        let _ = std::fs::remove_dir_all(&t);
+        assert!(environ.contains("MTLVK_DEVICE=0"), "{environ}");
+        assert!(!environ.contains("DPREFIX=") && !environ.contains("A64_DEVICE="), "{environ}");
+        if crate::sim::user_systemd() {
+            assert!(cgroup.contains("/x86sim.slice/x86sim-mtlvk-i0-"), "{cgroup}");
+        }
+    }
+
+    /// Issue #307: phones that find the helper gone together wait for one another's start
+    #[test]
+    fn lock_serializes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let t = std::env::temp_dir().join(format!("x86sim-mtlvk-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let base = t.join("mtlvk");
+        let (inside, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let ts: Vec<_> = (0..8)
+            .map(|_| {
+                let (base, inside, most) = (base.clone(), inside.clone(), most.clone());
+                std::thread::spawn(move || {
+                    let _l = super::lock(&base);
+                    let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 }
