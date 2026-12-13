@@ -1,7 +1,8 @@
 #!/bin/bash
 # x86Sim: requests with objects of the wrong shape to a booted phone's CoreSimulatorBridge (X86SIM_BRIDGE=standin, or
 # Apple's to compare), through host/openurl's raw call ({"cmd": "bridge"}): each must be answered (an error, not a
-# crash), and the stand-in must still be the same process at the end (its log gets no second "ready").
+# crash: Apple's Bridge dies on several, observed), and the stand-in must still be the same process at the end (its log
+# gets no second "ready").
 # Usage: tests/simbridge/malformed.sh <device data dir>   (e.g. var/device-a64-NAME/data)
 D=${1:?usage: malformed.sh <device data dir>}
 L=$D/var/log/x86sim-openurl.log
@@ -24,7 +25,12 @@ fails=0
 while IFS= read -r req; do
 	[ -z "$req" ] && continue
 	r=$(call "$req")
-	case $r in *'"ok":true'*) echo "answered: $req -> ${r:0:160}" ;; *) echo "FAIL: $req -> $r"; fails=$((fails + 1)) ;; esac
+	# reply id 71 (MACH_NOTIFY_SEND_ONCE): the reply right died unanswered, the Bridge with it
+	case $r in
+	*'"reply_id":71,'*) echo "FAIL (no reply: the Bridge went away): $req"; fails=$((fails + 1)) ;;
+	*'"ok":true'*) echo "answered: $req -> ${r:0:160}" ;;
+	*) echo "FAIL: $req -> $r"; fails=$((fails + 1)) ;;
+	esac
 done <<'EOF'
 "routine":"set_location_waypoints","object":[{},{},{},{}],"ints":[0,0,0]
 "routine":"set_location_waypoints","object":["a","b","c","d"],"ints":[0,0,0]

@@ -352,9 +352,12 @@ ROUTINE(install_app_with_info) {
 
 // ---- uninstall_app (1005): s bundle, o options -> o error
 
-// what InstallCoordination answers Apple's Bridge for an app that can't be removed
+// what InstallCoordination answers Apple's Bridge for an app that can't be removed (observed, iOS 27.2: uninstall of
+// com.apple.mobilesafari; installcoordinationd's own SourceFileLine / FunctionName keys left out)
 static NSError* undeletable(NSString* bid) {
-	return posixError(EPERM, @"Failed to uninstall the requested application", [NSString stringWithFormat:@"%@ can't be removed", bid]);
+	return [NSError errorWithDomain:@"IXErrorDomain" code:22 userInfo:@{
+		NSLocalizedDescriptionKey: [NSString stringWithFormat:@"App with identity [%@/Invalid/[system-defined]] cannot be uninstalled", bid],
+		NSLocalizedFailureReasonErrorKey: @"Uninstall prohibited." }];
 }
 
 // +[IXAppInstallCoordinator uninstallAppWithBundleID:requestUserConfirmation:NO completion:^(NSError*)], waited for,
@@ -641,6 +644,9 @@ static NSError* replaceDataContainer(NSURL* data, NSURL* container) {
 			break;
 		}
 	}
+	// the layout containermanagerd gives every new container, where the package leaves a folder out
+	for (NSString* sub in @[ @"Documents", @"Library", @"Library/Caches", @"Library/Preferences", @"SystemData", @"tmp" ])
+		if (!fail) [fm createDirectoryAtURL:[staging URLByAppendingPathComponent:sub] withIntermediateDirectories:YES attributes:nil error:nil];
 	// containermanagerd's own files in the container (its metadata), which the package does not have
 	NSArray* mine = fail ? nil : [fm contentsOfDirectoryAtURL:container includingPropertiesForKeys:nil options:0 error:&e];
 	if (!fail && !mine) fail = dataError(EIO, @"Failed to install the requested application data container", @"Could not get the existing data container location for the app.", nil, e);
@@ -712,8 +718,14 @@ ROUTINE(install_app_data_container) {
 	NSString* bid = ofClass([NSDictionary dictionaryWithContentsOfURL:infoURL][(__bridge NSString*)kCFBundleIdentifierKey], NSString.class);
 	id proxy = bid ? MSG(id, id, SEL, id)(cls(@"LSApplicationProxy"), sel_getUid("applicationProxyForIdentifier:"), bid) : nil;
 	NSURL* container = proxy && flag(proxy, "isInstalled") ? ofClass(prop(proxy, "dataContainerURL"), NSURL.class) : nil;
+	// x86Sim: on iOS 27.2 the proxy says no installed app (Apple's Bridge then answers this error for every app,
+	// observed); LaunchServices' record has the container
+	if (!container && bid) {
+		NSError* le = nil;
+		container = ofClass(prop([alloc_(@"LSApplicationRecord") initWithBundleIdentifier:bid allowPlaceholder:NO error:&le], "dataContainerURL"), NSURL.class);
+	}
 	if (!container) {
-		ANSWER(obj0, dataError(ENOENT, @"Failed to install the requested application data container",
+		ANSWER(obj0, dataError(EINVAL, @"Failed to install the requested application data container",
 			@"The app data package corresponds to an app that isn't currently installed.", @"Provide install the app first, then try again.", nil));
 		return;
 	}

@@ -169,7 +169,10 @@ EPERM 1, ENOMEM 12, ENOTSUP 45, ENETUNREACH 51, ETIMEDOUT 60). Description / fai
   InstallCoordination's error as it comes. With info: `{bundleID, installURL (LSApplicationRecord URL),
   persistentIdentifier}`.
 - `uninstall_app` (1005), verified: `+[IXAppInstallCoordinator uninstallAppWithBundleID:requestUserConfirmation:NO
-  completion:]`, waited for; its error. The options object is unarchived and logged only.
+  completion:^(NSError*)]`, waited for; its error. The options object is unarchived and logged only. A system app is
+  refused by InstallCoordination (observed, Safari): IXErrorDomain 22 "App with identity
+  [com.apple.mobilesafari/Invalid/[system-defined]] cannot be uninstalled", reason "Uninstall prohibited."; simctl
+  exits 1.
 - `launch_app` (1006), verified: options → FrontBoard's: `environment`, `arguments`, `stdout`, `stderr`,
   `wait_for_debugger` as FBSDebugOptionKey{Environment, Arguments, StandardOutPath, StandardErrorPath, WaitForDebugger}
   in `FBSOpenApplicationOptionKeyDebuggingOptions`; `enableCheckedAllocations` as `__EnableMTE` there; `binpref`
@@ -328,7 +331,10 @@ and errors, with these differences:
 - `install_app_data_container` holds RunningBoard's termination assertion on the app as the Bridge does, copies the
   package into a staging directory beside the container (with containermanagerd's metadata file) and swaps it in with
   two renames (the Bridge stages through containermanagerd's `container_replace`); a failure before the swap leaves the
-  old data. One replacement at a time per app, and the stand-in's launches of that app wait for it.
+  old data. One replacement at a time per app, and the stand-in's launches of that app wait for it. Apple's Bridge
+  finds no installed app for any package on iOS 27.2 (its LSApplicationProxy check; observed: EINVAL "The app data
+  package corresponds to an app that isn't currently installed."); the stand-in falls back to LaunchServices' record
+  and replaces the container. (`x86sim install_app_data` does the replacement host-side either way, core simctl.rs.)
 - Not done, answered with the Bridge's own error for a platform without them: `set_status_bar_overrides` (ENOTSUP;
   get answers no overrides; x86Sim's status bar goes through SystemStatus in `devctl.m`), `set_carplay_state`,
   `set_backlight_active`. `add_media` adds Live Photo halves as separate assets.
