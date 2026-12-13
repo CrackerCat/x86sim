@@ -69,10 +69,20 @@ fn run(cmd: &Cmd, current: String, target: Option<&Path>, latest: impl FnOnce(&s
     match update::install(&rel, target, Default::default()) {
         Ok(path) => {
             report.installed = Some(path.display().to_string());
-            report.restart_note = update::restart_note();
+            report.restart_note = notes(update::restart_note(), x86sim_core::share::status().map(|st| st.pid));
             (0, report)
         }
         Err(e) => report.failed(1, format!("couldn't install {}: {e:#}", rel.tag)),
+    }
+}
+
+/// What still runs the previous version after an install: phones (update::restart_note) and the hub, whose
+/// `x86sim serve` keeps the old program until it is started again
+fn notes(phones: Option<String>, serve_pid: Option<u32>) -> Option<String> {
+    let hub = serve_pid.map(|pid| format!("the hub (x86sim serve, pid {pid}) still runs the previous version: x86sim serve stop, then start it again"));
+    match (phones, hub) {
+        (Some(p), Some(h)) => Some(format!("{p}\n{h}")),
+        (p, h) => p.or(h),
     }
 }
 
@@ -118,6 +128,14 @@ mod tests {
             "current": "0.12.9", "channel": "stable", "latest": "v0.13.0", "update_available": true,
             "installed": null, "restart_note": null, "error": null
         }));
+    }
+
+    #[test]
+    fn restart_notes() {
+        assert_eq!(notes(None, None), None);
+        assert_eq!(notes(Some("a still runs".into()), None).as_deref(), Some("a still runs"));
+        assert!(notes(None, Some(42)).unwrap().contains("pid 42"));
+        assert_eq!(notes(Some("a".into()), Some(7)).unwrap().lines().count(), 2);
     }
 
     #[test]

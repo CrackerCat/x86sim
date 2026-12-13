@@ -196,7 +196,8 @@ for full releases only or `pre` to include pre-releases. An older release never 
 
 `--check` reports the current version, the newest release on the channel and whether there is an update. Without
 it, the command installs a newer release, prints its path and names any phones still running the old version.
-It leaves those phones running. Restart each with `x86sim restart NAME` when its work is done.
+It leaves those phones running. Restart each with `x86sim restart NAME` when its work is done. A running
+`x86sim serve` also keeps the previous version until it is started again (`x86sim serve stop`, then `x86sim serve`).
 
 | Exit | Meaning |
 | --- | --- |
