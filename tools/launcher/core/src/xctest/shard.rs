@@ -17,6 +17,7 @@ use super::report::Console;
 use crate::exit::fail;
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -210,22 +211,20 @@ impl Devices for Named {
 /// --shards N: devices leased from the pool for this process; a dead one given back (reset by a fresh boot)
 struct Pool {
     pool: String,
-    held: Vec<String>,
+    held: BTreeMap<PathBuf, String>,
 }
 
 impl Devices for Pool {
     fn take(&mut self) -> Option<PathBuf> {
         let o = crate::pool::TakeOpts { holder: "x86sim test --shards".into(), holder_pid: Some(std::process::id()), ttl_s: 0, reset: String::new(), wait_s: 600, ..Default::default() };
-        let name = match crate::pool::take(&self.pool, &o) {
-            Ok(t) => t.phone,
+        let taken = match crate::pool::take(&self.pool, &o) {
+            Ok(t) => t,
             Err(e) => {
                 println!("x86sim pool take: {e:#}");
                 return None;
             }
         };
-        let dev = super::device_path(&name)?;
-        self.held.push(name);
-        Some(dev)
+        Some(self.remember(taken))
     }
 
     fn replace(&mut self, dev: &Path) -> Option<PathBuf> {
@@ -243,11 +242,17 @@ impl Devices for Pool {
 }
 
 impl Pool {
+    fn remember(&mut self, taken: crate::pool::Taken) -> PathBuf {
+        // Re-resolving a display name can find a different device (or lose
+        // the lease altogether). The take already returned its path and id.
+        let dev = crate::devlife::realpath(&taken.path);
+        self.held.insert(dev.clone(), taken.id);
+        dev
+    }
+
     fn give(&mut self, dev: &Path, reset: Option<&str>) {
-        let n = name_of(dev);
-        if let Some(k) = self.held.iter().position(|h| *h == n) {
-            self.held.remove(k);
-            let _ = crate::pool::release(&self.pool, &n, reset);
+        if let Some(id) = self.held.remove(dev) {
+            let _ = crate::pool::release(&self.pool, &id, reset);
         }
     }
 }
@@ -459,7 +464,7 @@ pub fn main(a: &Args, con: &Console) -> Result<i32> {
         let n = devs.len();
         (Box::new(Named { devs }), n)
     } else if let Some(n) = a.shards {
-        (Box::new(Pool { pool: a.shard_pool.clone(), held: vec![] }), n)
+        (Box::new(Pool { pool: a.shard_pool.clone(), held: BTreeMap::new() }), n)
     } else {
         return Err(fail(2, "x86sim test: --shards N or --shard-on PHONE"));
     };
@@ -614,6 +619,19 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn shards_remember_distinct_leases_even_with_duplicate_display_names() {
+        let mut pool = Pool { pool: "qa".into(), held: BTreeMap::new() };
+        let lease = |id: &str| crate::pool::Taken {
+            phone: "QA".into(), id: id.into(), path: Path::new("/devices").join(id), ..Default::default()
+        };
+        let a = pool.remember(lease("device-a64-one"));
+        let b = pool.remember(lease("device-a64-two"));
+        assert_eq!(pool.held.remove(&b).as_deref(), Some("device-a64-two"));
+        assert_eq!(pool.held.remove(&a).as_deref(), Some("device-a64-one"));
+        assert!(pool.held.is_empty());
     }
 
     #[test]
