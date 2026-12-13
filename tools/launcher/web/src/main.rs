@@ -151,6 +151,28 @@ fn Root(me: Me) -> Element {
             }
         }
     });
+    // refresh the device list as soon as a hidden tab comes back into view
+    dioxus::dioxus_core::use_hook_with_cleanup(
+        move || {
+            use wasm_bindgen::{closure::Closure, JsCast};
+            let f = Closure::<dyn Fn(web_sys::Event)>::new(move |_| {
+                if !api::window().document().map(|d| d.hidden()).unwrap_or(false) {
+                    let mut l = list;
+                    l.restart();
+                }
+            });
+            if let Some(doc) = api::window().document() {
+                let _ = doc.add_event_listener_with_callback("visibilitychange", f.as_ref().unchecked_ref());
+            }
+            Rc::new(f)
+        },
+        |f| {
+            use wasm_bindgen::JsCast;
+            if let Some(doc) = api::window().document() {
+                let _ = doc.remove_event_listener_with_callback("visibilitychange", AsRef::<wasm_bindgen::JsValue>::as_ref(&*f).unchecked_ref());
+            }
+        },
+    );
     // the hub's state (owner) with its messages
     use_future(move || async move {
         if !owner {

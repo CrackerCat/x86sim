@@ -38,6 +38,7 @@ pub fn use_poll<T: DeserializeOwned + PartialEq + Clone + 'static>(path: impl Fn
             let mut last_path: Option<Option<String>> = None;
             let mut last_kick = u64::MAX;
             let mut waited = 0u32;
+            let mut was_hidden = false;
             loop {
                 let p = path();
                 let changed = last_path.as_ref() != Some(&p);
@@ -45,6 +46,10 @@ pub fn use_poll<T: DeserializeOwned + PartialEq + Clone + 'static>(path: impl Fn
                     data.set(None);
                 }
                 let hidden = crate::api::window().document().map(|d| d.hidden()).unwrap_or(false);
+                if !hidden && was_hidden {
+                    waited = ms;
+                }
+                was_hidden = hidden;
                 if changed || *kick.peek() != last_kick || (waited >= ms && !hidden) {
                     last_path = Some(p.clone());
                     last_kick = *kick.peek();
@@ -58,8 +63,11 @@ pub fn use_poll<T: DeserializeOwned + PartialEq + Clone + 'static>(path: impl Fn
                         }
                     }
                 }
-                gloo_timers::future::TimeoutFuture::new(50).await;
-                waited += 50;
+                let step = if hidden { 500 } else { 50 };
+                gloo_timers::future::TimeoutFuture::new(step).await;
+                if !hidden {
+                    waited = waited.saturating_add(step);
+                }
             }
         }
     });

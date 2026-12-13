@@ -132,10 +132,21 @@ ok(await waitFor("document.body.innerText.includes('logtest')"), "Devices: rende
 ok(await waitFor("document.body.innerText.includes('Add device')"), "Devices: Add device for the owner");
 ok(await waitFor("!!document.querySelector('a.badge[href$=\"#/settings\"]') && /\\d( of \\d+)? running · [\\d.]+ GB free · load/.test(document.querySelector('a.badge[href=\"/#/settings\"], a.badge[href$=\"#/settings\"]').innerText)"), "Devices: the limits badge (running · free memory · load)");
 ok(!(await ev("!!document.querySelector('[data-pool-group]:not([data-pool-group=Offline]):not([data-pool-group=Standalone])')")), "Devices: no pool, no pool group");
-ok(await ev("!document.querySelector('[data-devgrid]') && !document.querySelector('[aria-label=\"View\"]') && !document.querySelector('canvas, img[src*=thumb]')"), "Devices: no cards, no grid / list toggle, no screen pictures");
+ok(await ev("!document.querySelector('[data-devgrid]') && !document.querySelector('canvas, img[src*=thumb]')"), "Devices: no cards, no screen pictures");
 ok(await ev("(() => { const g = document.querySelector('[data-pool-group=\"Offline\"]'); return !!g && !!g.querySelector('[data-device=\"device-a64-logtest\"]') && g.innerText.includes('logtest'); })()"), "Devices: a device that is off is a row of the Offline group");
 ok(await ev("[...document.querySelectorAll('[aria-label=\"Device type\"] [role=radio]')].some(b => b.querySelector('[aria-hidden]')?.textContent === '1' && b.textContent.startsWith('All'))"), "…the type tabs count it (a count beside the name)");
 ok(await ev("(() => { const f = document.querySelector('input[aria-label=\"Search devices\"]'), g = document.querySelector('[data-groups]'); return !!(f.compareDocumentPosition(g) & Node.DOCUMENT_POSITION_FOLLOWING); })()"), "…search, types and sort above the groups");
+// running-only filter: hides offline devices and shows the empty state; toggling again brings them back
+await ev("document.querySelector('[data-filter-running]').click()");
+ok(await waitFor("document.querySelector('[data-filter-running]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-device=\"device-a64-logtest\"]') && !!document.querySelector('[data-empty]')"), "Devices: Running filter hides offline devices");
+await ev("document.querySelector('[data-filter-running]').click()");
+ok(await waitFor("document.querySelector('[data-filter-running]')?.getAttribute('aria-pressed') === 'false' && !!document.querySelector('[data-device=\"device-a64-logtest\"]')"), "…toggling Running off restores them");
+// list / table view toggle: compact table with semantic headers and device row
+await ev("[...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'Table').click()");
+ok(await waitFor("(() => { const t = document.querySelector('table[data-device-table]'); return !!t && t.querySelectorAll('thead th').length >= 6 && !!t.querySelector('tbody tr[data-device=\"device-a64-logtest\"]'); })()"), "Devices: Table view shows a semantic table with the device row");
+await shot("devices-table");
+await ev("[...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'List').click()");
+ok(await waitFor("!!document.querySelector('[data-pool-group=\"Offline\"] [data-device=\"device-a64-logtest\"]')"), "…switching back to List restores grouped rows");
 // the row's menu: everything the card's menu had, and erase
 await ev("document.querySelector('[data-device=\"device-a64-logtest\"] button[aria-haspopup=menu]').click()");
 ok(await waitFor("(() => { const m = [...document.querySelectorAll('.menu')].find(m => m.matches(':popover-open')); return m && ['Open', 'Open in own window', 'Rename…', 'Clone…', 'Erase…', 'Remove…'].every(t => [...m.querySelectorAll('button')].some(b => b.innerText.trim() === t)); })()"), "Offline row menu: open, own window, rename, clone, erase, remove");
