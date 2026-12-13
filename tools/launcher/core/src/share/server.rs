@@ -1068,8 +1068,14 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
                 "features" if control => answer(&mut s, srv.devices.features(&inst)),
                 "simulate" if control => answer(&mut s, srv.devices.simulate(&inst)),
                 "gpu" if control => answer(&mut s, srv.devices.gpu(&inst)),
+                "location" if control => answer(&mut s, srv.devices.location(&inst)),
                 _ => error(&mut s, 404, "not found"),
             }
+        }
+        ("POST", ["api", "phones", id, "location"]) if control && srv.visible(&g, id) => {
+            let Some(inst) = device(&mut s, id) else { return };
+            let b: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            answer(&mut s, srv.devices.set_location(&inst, &b))
         }
         ("POST", ["api", "phones", id, "features" | "simulate" | "gpu" | "restart"]) if control && srv.visible(&g, id) => {
             let Some(inst) = device(&mut s, id) else { return };

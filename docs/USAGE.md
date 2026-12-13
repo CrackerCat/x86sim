@@ -22,9 +22,11 @@ Its pages:
   it. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
   (copied or saved).
   Its Simulate section sets appearance, text size, Increase Contrast, fidelity and the hardware keyboard, and erases
-  or clones the device. Further folds hold Share, Web Inspector, Network (an app's requests), Accessibility, a CPU
-  profile, sound and the stream's quality; Advanced has the device's boot settings (graphics, background services,
-  memory cap, GPU helper sharing, extra environment), its paths and ids, and app install. The overview says which
+  or clones the device. Location sets the simulated location (as `x86sim location`): a place (latitude, longitude, or a
+  map link with it), one of Apple's scenarios, or a route between places at a speed. Further folds hold Share, Web
+  Inspector, Network (an app's requests), Accessibility, a CPU profile, sound and the stream's quality; Advanced has
+  the device's boot settings (graphics, background services, memory cap, GPU helper sharing, extra environment), its
+  paths and ids, and app install. The overview says which
   GPU a running device renders on and whether its GPU buffers are shared or copied
   ([METAL.md](METAL.md#how-buffers-reach-the-gpu)). Screenshots and recordings are saved by the browser.
 - **Screens**: a device is drawn with a plain bezel and the corner radius of its device type. An iPhone Duo shows

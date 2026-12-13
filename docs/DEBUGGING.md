@@ -142,6 +142,31 @@ When the translator itself ends a process (a full code cache, an internal assert
 translator log has `translator fatal: <message>`, which `app_state`, `app_launch` and `x86sim logs BUNDLEID` give as
 the abort reason (`reason: translator: ...`).
 
+### An app's own system calls (svc #0x80)
+
+Some apps make XNU system calls themselves (`svc #0x80`) instead of calling libSystem: integrity and jailbreak checks
+in games often do. The translator log has one `xnu syscall N (svc #0x80 at ..., lr ...)` line the first time each
+number is seen. `SYSCALL_LOG` adds a line for each call, after it returns, with its arguments and result:
+
+```
+x86sim translator qa set --program MyGame SYSCALL_LOG=all     # every call; =N: the first N calls of each number
+x86sim logs com.example.mygame                                # (relaunch the app first)
+```
+
+```
+xnu syscall 338 stat64("/bin/bash", 0x16fdfe8a0) = 0 {mode 0100755 uid 501 size 1054624} [indirect] (svc ..., lr ...)
+xnu syscall 33 access("/Applications/Cydia.app", 0) = error 2 ENOENT [indirect] (svc ..., lr ...)
+xnu syscall 202 __sysctl({1, 14, 1, 48} kern.proc.pid.48, ...) = 0 {len 648, 1 kinfo_proc: pid 48 ppid 41 comm "MyGame" p_flag 0x4 (not P_TRACED)} ...
+xnu syscall 157 statfs("/", 0x16fdfe7a0) = 0 {type "apfs" flags 0x9000 LOCAL|DOVOLFS on "/" from "overlay"} ...
+```
+
+Paths are read from the app's memory (an unreadable pointer shows as `<unreadable 0x...>`), descriptors are shown
+with the Linux file they are open on, a sysctl MIB with its name; a result is the value or `error N ENAME` (the
+carry flag set). The calls integrity checks use have their output decoded: stat's mode and size, statfs's type,
+flags and mount, sysctl's value (kern.proc's `p_flag` with `P_TRACED`, `e_ppid`), getdirentries' names,
+shared_region_check_np's address, readlink's target, csops' flags. A run-time setting: the app keeps the shared
+pre-translated image. `X86SIM_A64_SYSCALL_LOG` in a program's environment does the same.
+
 ## Memory: resident zero pages
 
 A phone's real memory is its cgroup (`memory.stat` of its `x86sim-<pid>.scope`), not summed RSS or PSS.

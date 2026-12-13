@@ -18,6 +18,7 @@ pub const RUNTIME_ONLY: &[&str] = &[
     "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG", "UNMAPLOG", "CHECKLOG", "ICLOG",
     "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME", "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE",
     "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD", "COUNT",
+    "SYSCALL_LOG",
 ];
 /// Set by the boot or the translator itself: never from the file
 const RESERVED: &[&str] = &["EXE", "LOG", "DEVICE_CONF", "PENV_FILE"];
