@@ -177,9 +177,14 @@ fn holder_alive(l: &Lease) -> bool {
 pub fn with_state<T>(pool: &str, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
     let lock = lock_pool(pool)?;
     let path = dir().join(format!("{pool}.json"));
-    let mut st: State = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| State { pool: pool.into(), ..Default::default() });
+    let saved = std::fs::read(&path).ok();
+    let mut st: State = saved.as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_else(|| State { pool: pool.into(), ..Default::default() });
     let r = f(&mut st)?;
-    crate::aot::write_json(&path, &st)?;
+    // A waiter checks repeatedly. Don't replace the state file just to
+    // publish the same bytes, but still reconcile the free holds below.
+    if saved.as_deref() != Some(serde_json::to_vec_pretty(&st)?.as_slice()) {
+        crate::aot::write_json(&path, &st)?;
+    }
     // a free member is the pool's own in the queue, parked: a boot that waits may have its room
     let free: Vec<String> = st.members.values().filter(|m| m.state == "free").map(|m| hold_key(&m.id)).collect();
     let _ = queue::with(|q| {
@@ -446,17 +451,7 @@ fn reap(st: &mut State) {
                     end_lease(st, &id, &format!("lease of {} expired", l.holder), None);
                 }
             }
-            "resetting" if !worker_running(&m) => {
-                let mm = st.members.get_mut(&id).unwrap();
-                // a worker that ended (or was killed) mid re-clone, leaving no device: never free
-                let gone = std::iter::once(id.as_str()).chain(mm.watch.as_deref()).any(|d| !var_dir(d).join("sim.env").is_file());
-                mm.state = if gone { "broken" } else { "free" }.into();
-                if gone && !mm.note.contains("no device left") {
-                    mm.note += "; its reset ended with no device left (x86sim pool prune drops it, pool up N makes it again)";
-                }
-                mm.worker = None;
-                mm.worker_start = None;
-            }
+            "resetting" if !worker_running(&m) => settle_reset(st.members.get_mut(&id).unwrap()),
             _ => {}
         }
     }
@@ -1159,6 +1154,7 @@ pub fn take(pool: &str, o: &TakeOpts) -> Result<Taken> {
         let mut setup: Option<String> = None;
         let mut cancelled = false;
         let mut handed = false;
+        let mut resetting = vec![];
         // (one that is off: it is its taker's in the queue only once it is up, so its boot waits for a device slot as
         // any other does)
         let mut boots = false;
@@ -1175,6 +1171,7 @@ pub fn take(pool: &str, o: &TakeOpts) -> Result<Taken> {
                 cancelled = true;
                 return Ok(None);
             };
+            resetting.extend(st.members.values().filter(|m| m.state == "resetting").filter_map(|m| m.worker.zip(m.worker_start)));
             let free = |m: &&Member| m.state == "free" && ready(lv.get(&m.id));
             let watch_ready = |m: &Member| m.watch.as_ref().is_some_and(|w| ready(lv.get(w)));
             let nfree = st.members.values().filter(free).count();
@@ -1317,8 +1314,34 @@ pub fn take(pool: &str, o: &TakeOpts) -> Result<Taken> {
             bail!("{}", none_free(pool, &status(pool)?, o.wait_s, t0.elapsed().as_secs(), o.booted_only));
         }
         crate::cancel::check()?;
-        std::thread::sleep(Duration::from_secs(2));
+        wait_for_reset(&resetting, Duration::from_secs_f64((until - t0.elapsed().as_secs_f64()).clamp(0.0, 2.0)));
     }
+}
+
+/// A reset often finishes just after a take checks. Wait on the actual
+/// workers (never while holding a pool or queue lock), up to the next queue
+/// heartbeat. An older kernel without pidfds keeps the timed retry.
+fn wait_for_reset(workers: &[(u32, u64)], timeout: Duration) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut fds = vec![];
+    for &(pid, start) in workers {
+        // SAFETY: pidfd_open takes a pid and flags. On success it returns a
+        // fresh descriptor, owned here until poll has returned.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+        if fd >= 0 {
+            fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        if proc_start(pid) != Some(start) {
+            return;
+        }
+    }
+    if fds.is_empty() {
+        std::thread::sleep(timeout);
+        return;
+    }
+    let mut pollfds: Vec<_> = fds.iter().map(|fd| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+    // SAFETY: pollfds is writable for the stated number of elements.
+    unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout.as_millis().min(i32::MAX as u128) as i32) };
 }
 
 /// Why a take got no device: the members' states, who holds the leased ones, and what would give one. A pool never
@@ -1409,8 +1432,17 @@ pub fn renew(pool: &str, phone: &str, ttl_s: u64) -> Result<u64> {
 /// `pool prune` / `pool up` deal with it.
 pub fn reset_worker(pool: &str, id: &str, mode: &str, apps_at_take: &[String], watch_apps_at_take: &[String]) -> Result<()> {
     let r = reset_member(pool, id, mode, apps_at_take, watch_apps_at_take);
-    if let Err(e) = &r {
-        let me = std::process::id();
+    let me = std::process::id();
+    if r.is_ok() {
+        // Publish completion under the same lock as the handoff. A waiter
+        // need not wait for a later status poll to reap a successful worker.
+        with_state(pool, |st| {
+            if let Some(m) = st.members.get_mut(id) {
+                finish_reset(m, me);
+            }
+            Ok(())
+        })?;
+    } else if let Err(e) = &r {
         with_state(pool, |st| {
             let Some(m) = st.members.get_mut(id).filter(|m| m.state == "resetting" && m.worker == Some(me)) else { return Ok(()) };
             let gone = std::iter::once(id).chain(m.watch.as_deref()).any(|d| !var_dir(d).join("sim.env").is_file());
@@ -1426,6 +1458,25 @@ pub fn reset_worker(pool: &str, id: &str, mode: &str, apps_at_take: &[String], w
         })?;
     }
     r
+}
+
+fn finish_reset(m: &mut Member, worker: u32) {
+    if m.state != "resetting" || m.worker != Some(worker) {
+        return;
+    }
+    settle_reset(m);
+}
+
+/// Shared by the worker and the fallback reaper. A worker killed mid
+/// re-clone may leave no device; never publish that member as free.
+fn settle_reset(m: &mut Member) {
+    let gone = std::iter::once(m.id.as_str()).chain(m.watch.as_deref()).any(|id| !var_dir(id).join("sim.env").is_file());
+    m.state = if gone { "broken" } else { "free" }.into();
+    if gone && !m.note.contains("no device left") {
+        m.note += "; its reset ended with no device left (x86sim pool prune drops it, pool up N makes it again)";
+    }
+    m.worker = None;
+    m.worker_start = None;
 }
 
 /// #317: sweep uncleaned XCTest attachments (`com.apple.testmanagerd/tmp/Attachments/*`) and stale install staging
@@ -2088,6 +2139,22 @@ mod tests {
     }
 
     /// a member whose re-clone failed, or whose folder is gone or half made, is no device: pool prune's
+    #[test]
+    fn stale_reset_completion_never_frees_a_later_lease_or_a_new_worker() {
+        let mut m = Member { id: "device-a64-gone-fixture".into(), state: "leased".into(), ..Default::default() };
+        finish_reset(&mut m, 42);
+        assert_eq!(m.state, "leased");
+        m.state = "resetting".into();
+        m.worker = Some(43);
+        m.worker_start = Some(100);
+        finish_reset(&mut m, 42);
+        assert_eq!(m.state, "resetting");
+        finish_reset(&mut m, 43);
+        assert_eq!(m.state, "broken");
+        assert_eq!(m.worker, None);
+        assert_eq!(m.worker_start, None);
+    }
+
     #[test]
     fn lost_members() {
         let m = |id: &str, state: &str| Member { id: id.into(), state: state.into(), ..Default::default() };
