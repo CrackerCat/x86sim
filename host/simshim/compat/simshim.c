@@ -773,6 +773,108 @@ __attribute__((constructor)) static void shim_mtlc_setup(void)
 	_dyld_register_func_for_add_image(shim_mtlc_added);
 }
 
+// x86Sim: Metal pipelines the compiler refuses, in any process: one line each on stderr (the app's console:
+// `x86sim launch --console`, `x86sim logs`), with the functions and the compiler's message. Most apps drop such an error
+// without a word and draw nothing, as Duolingo's Rive views did on device-built shaders; first 30 per process.
+// X86SIM_METAL_ERRLOG=0: off.
+static int shim_mtlerr_n;
+static const char* shim_objc_str(id o)
+{
+	return o ? ((const char* (*)(id, SEL)) objc_msgSend)(o, sel_registerName("UTF8String")) : NULL;
+}
+static const char* shim_fn_name(id desc, const char* getter)
+{
+	id fn = desc ? ((id (*)(id, SEL)) objc_msgSend)(desc, sel_registerName(getter)) : nil;
+	const char* s = fn ? shim_objc_str(((id (*)(id, SEL)) objc_msgSend)(fn, sel_registerName("name"))) : NULL;
+	return s ? s : "-";
+}
+static void shim_mtlerr_say(const char* kind, id desc, bool render, id err)
+{
+	if (!err || __atomic_fetch_add(&shim_mtlerr_n, 1, __ATOMIC_RELAXED) >= 30)
+		return;
+	const char* msg = shim_objc_str(((id (*)(id, SEL)) objc_msgSend)(err, sel_registerName("localizedDescription")));
+	if (render)
+		fprintf(stderr, "simshim: Metal %s pipeline refused (vertex %s, fragment %s): %s\n", kind,
+			shim_fn_name(desc, "vertexFunction"), shim_fn_name(desc, "fragmentFunction"), msg ? msg : "?");
+	else
+		fprintf(stderr, "simshim: Metal %s pipeline refused (%s): %s\n", kind, shim_fn_name(desc, "computeFunction"), msg ? msg : "?");
+}
+static id (*shim_rps_orig)(id, SEL, id, id*);
+static id shim_rps(id self, SEL sel, id desc, id* err)
+{
+	id e = nil;
+	id r = shim_rps_orig(self, sel, desc, err ? err : &e);
+	if (!r)
+		shim_mtlerr_say("render", desc, true, err ? *err : e);
+	return r;
+}
+static id (*shim_rpso_orig)(id, SEL, id, unsigned long, id*, id*);
+static id shim_rpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* err)
+{
+	id e = nil;
+	id r = shim_rpso_orig(self, sel, desc, opt, refl, err ? err : &e);
+	if (!r)
+		shim_mtlerr_say("render", desc, true, err ? *err : e);
+	return r;
+}
+static void (*shim_rpsa_orig)(id, SEL, id, void (^)(id, id));
+static void shim_rpsa(id self, SEL sel, id desc, void (^h)(id, id))
+{
+	shim_rpsa_orig(self, sel, desc, ^(id st, id err) {
+		if (!st)
+			shim_mtlerr_say("render", desc, true, err);
+		if (h)
+			h(st, err);
+	});
+}
+static void (*shim_rpsoa_orig)(id, SEL, id, unsigned long, void (^)(id, id, id));
+static void shim_rpsoa(id self, SEL sel, id desc, unsigned long opt, void (^h)(id, id, id))
+{
+	shim_rpsoa_orig(self, sel, desc, opt, ^(id st, id refl, id err) {
+		if (!st)
+			shim_mtlerr_say("render", desc, true, err);
+		if (h)
+			h(st, refl, err);
+	});
+}
+static id (*shim_cpso_orig)(id, SEL, id, unsigned long, id*, id*);
+static id shim_cpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* err)
+{
+	id e = nil;
+	id r = shim_cpso_orig(self, sel, desc, opt, refl, err ? err : &e);
+	if (!r)
+		shim_mtlerr_say("compute", desc, false, err ? *err : e);
+	return r;
+}
+static void shim_mtlerr_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	static bool done;
+	Class d = done ? Nil : objc_getClass("MTLSimDevice");
+	if (!d)
+		return;
+	done = true;
+	struct { const char* sel; IMP mine; void** orig; } h[] = {
+		{"newRenderPipelineStateWithDescriptor:error:", (IMP) shim_rps, (void**) &shim_rps_orig},
+		{"newRenderPipelineStateWithDescriptor:options:reflection:error:", (IMP) shim_rpso, (void**) &shim_rpso_orig},
+		{"newRenderPipelineStateWithDescriptor:completionHandler:", (IMP) shim_rpsa, (void**) &shim_rpsa_orig},
+		{"newRenderPipelineStateWithDescriptor:options:completionHandler:", (IMP) shim_rpsoa, (void**) &shim_rpsoa_orig},
+		{"newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP) shim_cpso, (void**) &shim_cpso_orig},
+	};
+	for (size_t i = 0; i < sizeof h / sizeof h[0]; i++) {
+		Method m = class_getInstanceMethod(d, sel_registerName(h[i].sel));
+		if (m)
+			*h[i].orig = (void*) method_setImplementation(m, h[i].mine);
+	}
+}
+__attribute__((constructor)) static void shim_mtlerr_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_ERRLOG");
+	if (e && strcmp(e, "0") == 0)
+		return;
+	_dyld_register_func_for_add_image(shim_mtlerr_added);
+}
+
 // Platforms 2 debug (X86SIM_XR_INLOG=1): what RealitySimulation's digitizer input sees
 extern int64_t IOHIDEventGetIntegerValue(void*, uint32_t) __attribute__((weak_import));
 extern uint64_t IOHIDEventGetSenderID(void*) __attribute__((weak_import));
