@@ -752,7 +752,10 @@ impl Jetsam {
                 fg_app |= !uisvc;
                 continue;
             }
-            if self.seen[&r.key].bg.is_none() {
+            // A status query has no previous observations. Nor is a UI service
+            // first seen in the background an app leaving the foreground.
+            let st = &self.seen[&r.key];
+            if !status && st.bg.is_none() && (!uisvc || st.fg_seen != 0.0) {
                 self.memory_warning(now);
             }
             let st = self.seen.get_mut(&r.key).unwrap();
@@ -1042,6 +1045,42 @@ mod tests {
 
     /// issue #295: MTLCompilerService and pkd going (not by a reclaim) and starting are logged; the first sweep, other
     /// processes and a reclaimed one are not
+    #[test]
+    fn warning_requires_a_background_event_outside_status() {
+        let cfg = Config {
+            data: std::env::temp_dir().join(format!("x86sim-warning-{}", std::process::id())),
+            warn: true, knobs: KNOBS.into_iter().collect(), ..Default::default()
+        };
+        let check = |exe: &str, status: bool, first_in_front: bool| {
+            let mut j = Jetsam::new(cfg.clone(), 0.0);
+            let mut w = Simulated {
+                cfg: cfg.clone(),
+                s: Sweep {
+                    now: 1000.0, procs: vec![(1, 101, exe.into(), 1.0, 0.0)],
+                    susp: Some(vec![]), jetsam: Some(vec![]), front: None, fresh: None,
+                    start_of: HashMap::new(), status, verbose: false,
+                },
+                killed: vec![],
+            };
+            if first_in_front {
+                j.sweep(&mut w, false, status);
+            }
+            w.s.now = 1002.0;
+            w.s.susp = Some(vec![(1, 1002.0)]);
+            j.sweep(&mut w, false, status);
+            w.s.now = 1015.0; // past WARN_EVERY, still the same background interval
+            j.sweep(&mut w, false, status);
+            j.warned
+        };
+        let service = "/Applications/Spotlight.app/Spotlight";
+        let app = "/Applications/Example.app/Example";
+        assert_eq!(check(app, true, false), 0.0);
+        assert_eq!(check(service, false, false), 0.0);
+        assert_eq!(check(service, false, true), 1002.0);
+        assert_eq!(check(app, false, true), 1002.0);
+        assert_eq!(check(app, false, false), 1002.0);
+    }
+
     #[test]
     fn watched_daemons_logged() {
         let p = |dpid: i64, exe: &str, start: f64| (dpid, Proc { lpid: dpid + 1000, exe: exe.into(), start, cpu: 0.0 });
