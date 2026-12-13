@@ -407,6 +407,7 @@ pub struct Runner<'c> {
     pub rtroot: PathBuf,
     pub phone: String,
     pub work: PathBuf,
+    _activity: Option<std::fs::File>,
     pub profraw: PathBuf,
     pub out: PathBuf,
     d: crate::simctl::Dev,
@@ -446,7 +447,7 @@ impl<'c> Runner<'c> {
     pub fn new(a: &Args, dev: &Path, con: &'c Console) -> Result<Runner<'c>> {
         let (plat, rt) = super::device_platform(dev);
         let data = dev.join("data");
-        let work = data.join("tmp/x86sim-xctest").join(crate::simctl::rand_hex(8));
+        let work = super::work_root(&data).join(crate::simctl::rand_hex(8));
         std::fs::create_dir_all(&work)?;
         let phone = super::device_name(dev);
         let out = PathBuf::from(a.out.clone().unwrap_or_else(|| super::scratch(&format!("{phone}-{}", super::strftime(super::now(), "%Y%m%d-%H%M%S", false))).display().to_string()));
@@ -463,6 +464,7 @@ impl<'c> Runner<'c> {
             rt,
             phone,
             profraw: work.join("profraw"),
+            _activity: super::hold_services(&data),
             data,
             work,
             out,

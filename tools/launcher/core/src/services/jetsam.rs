@@ -816,6 +816,7 @@ impl Jetsam {
         // HOT's long grace is for app opens: not at an untouched home screen
         let warm = now - inp.max(self.start) < self.cfg.k("IDLE_HOT");
         let host_apps = app_rows.iter().any(|&i| !has_any(&rows[i].exe, UISVC));
+        let tests_active = testing || crate::xctest::active(&self.cfg.data);
         for r in &rows {
             if r.exe.contains(".appex/") {
                 if (self.cfg.webkit_with_app && r.exe.contains("com.apple.WebKit.") && host_apps) || has_any(&r.exe, NEVER_EXT) {
@@ -835,7 +836,10 @@ impl Jetsam {
                 continue;
             }
             let st = self.seen.get_mut(&r.key).unwrap();
-            if !r.idle || (dirty & 4 != 0 && !self.cfg.dirty_ok.contains(name)) {
+            // A target can exit before the next one installs or attaches.
+            // Let these services earn a full idle interval after the run.
+            let in_use = tests_active && matches!(name, "testmanagerd" | "installd" | "installcoordinationd" | "com.apple.MobileInstallationHelperService");
+            if in_use || !r.idle || (dirty & 4 != 0 && !self.cfg.dirty_ok.contains(name)) {
                 st.clean = None;
                 continue;
             }
@@ -1090,5 +1094,36 @@ mod tests {
         let me = std::process::id().to_string();
         assert!(!cgroup_covers(&listed, &["10".into(), me]));
         assert!(cgroup_covers(&listed, &["10".into(), "4294967294".into()]));
+    }
+
+    #[test]
+    fn between_targets_only_the_test_services_keep_their_idle_grace() {
+        let data = std::env::temp_dir().join(format!("x86sim-test-services-{}", std::process::id()));
+        let work = crate::xctest::work_root(&data);
+        std::fs::create_dir_all(&work).unwrap();
+        let lock = std::fs::File::open(&work).unwrap();
+        lock.try_lock_shared().unwrap();
+        let cfg = Config { data: data.clone(), knobs: KNOBS.into_iter().collect(), daemons: true, ..Default::default() };
+        let mut j = Jetsam::new(cfg.clone(), 0.0);
+        let sweep = |j: &mut Jetsam, now: f64, other: bool| {
+            let mut daemons = vec!["testmanagerd", "installd", "installcoordinationd", "com.apple.MobileInstallationHelperService"];
+            if other {
+                daemons.push("unrelated");
+            }
+            let s = Sweep {
+                now,
+                procs: daemons.iter().zip(1..).map(|(n, pid)| (pid, 100 + pid, format!("/usr/libexec/{n}"), 1.0, 0.0)).collect(),
+                jetsam: Some((1..=daemons.len() as i64).map(|pid| (pid, 5.0, vec![0, 3])).collect()),
+                susp: Some(vec![]), front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+            };
+            j.sweep(&mut Simulated { cfg: cfg.clone(), s, killed: vec![] }, false, false)
+        };
+        assert!(sweep(&mut j, 1000.0, true).is_empty());
+        assert!(sweep(&mut j, 1010.0, true).is_empty());
+        assert_eq!(sweep(&mut j, 1050.0, true), [105]);
+        drop(lock);
+        assert!(sweep(&mut j, 1052.0, false).is_empty());
+        assert_eq!(sweep(&mut j, 1084.0, false), [101, 102, 103, 104]);
+        std::fs::remove_dir_all(data).unwrap();
     }
 }
