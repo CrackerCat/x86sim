@@ -8,18 +8,30 @@ use crate::dev::{command, stream, work_dir, Kind};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// The JavaScript package manager the app uses (its lock file)
+/// The app's lock file: (its directory, the package manager it is of). An app in a workspace (a monorepo) has none of
+/// its own: the workspace's is in its root, and the packages are often all in the root's node_modules too. So the
+/// nearest one from the app's directory up, among the directories that are packages
+fn lock(d: &Path) -> Option<(&Path, &'static str)> {
+    d.ancestors().filter(|a| *a == d || a.join("package.json").is_file()).find_map(|a| {
+        let has = |f: &str| a.join(f).exists();
+        let pm = if has("yarn.lock") {
+            "yarn"
+        } else if has("pnpm-lock.yaml") {
+            "pnpm"
+        } else if has("bun.lock") || has("bun.lockb") {
+            "bun"
+        } else if has("package-lock.json") {
+            "npm"
+        } else {
+            return None;
+        };
+        Some((a, pm))
+    })
+}
+
+/// The JavaScript package manager the app uses (its lock file, or its workspace's)
 pub fn package_manager(d: &Path) -> &'static str {
-    let has = |f: &str| d.join(f).exists();
-    if has("yarn.lock") {
-        "yarn"
-    } else if has("pnpm-lock.yaml") {
-        "pnpm"
-    } else if has("bun.lock") || has("bun.lockb") {
-        "bun"
-    } else {
-        "npm"
-    }
+    lock(d).map_or("npm", |l| l.1)
 }
 
 /// The Node a project pins (.nvmrc / .node-version in its directory or above, as nvm and fnm look): (version, file)
@@ -99,10 +111,12 @@ impl Js {
     }
 }
 
-/// `PM install` when the app has no node_modules
+/// `PM install` when the app has no node_modules: none of its own and none in its workspace's root (where a workspace's
+/// install puts the packages; the app's directory then often has none)
 pub fn node_modules(d: &Path, say: Say) -> Result<Js> {
     let js = Js::of(d)?;
-    if !d.join("node_modules").is_dir() {
+    let root = lock(d).map_or(d, |l| l.0);
+    if !d.join("node_modules").is_dir() && !root.join("node_modules").is_dir() {
         let mut c = js.cmd(&js.pm);
         c.arg("install").current_dir(d);
         titled(c, &format!("{} install", js.pm), say)?;
@@ -110,9 +124,11 @@ pub fn node_modules(d: &Path, say: Say) -> Result<Js> {
     Ok(js)
 }
 
-/// The app's React Native (node_modules/react-native): (major, minor)
+/// The app's React Native (node_modules/react-native, the app's or the nearest above it, as Node resolves it):
+/// (major, minor)
 fn rn_version(d: &Path) -> Option<(u32, u32)> {
-    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("node_modules/react-native/package.json")).ok()?).ok()?;
+    let f = d.ancestors().map(|a| a.join("node_modules/react-native/package.json")).find(|f| f.is_file())?;
+    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(f).ok()?).ok()?;
     let mut v = j["version"].as_str()?.split('.').map(|n| n.parse().ok());
     Some((v.next()??, v.next()??))
 }
@@ -282,6 +298,35 @@ mod tests {
         std::fs::create_dir_all(app.join("node_modules/react-native")).unwrap();
         std::fs::write(app.join("node_modules/react-native/package.json"), r#"{"version": "0.83.9"}"#).unwrap();
         assert_eq!(super::rn_version(&app), Some((0, 83)));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn workspace() {
+        let t = std::env::temp_dir().join(format!("x86sim-jsws-{}", std::process::id()));
+        let (root, app) = (t.join("repo"), t.join("repo/packages/app"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"workspaces": ["packages/*"]}"#).unwrap();
+        std::fs::write(app.join("package.json"), "{}").unwrap();
+        // the workspace's lock file, in its root
+        std::fs::write(root.join("bun.lock"), "").unwrap();
+        assert_eq!(super::lock(&app), Some((root.as_path(), "bun")));
+        assert_eq!(super::package_manager(&app), "bun");
+        // the app's own, nearer, wins
+        std::fs::write(app.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(super::lock(&app), Some((app.as_path(), "npm")));
+        std::fs::write(app.join("yarn.lock"), "").unwrap();
+        assert_eq!(super::package_manager(&app), "yarn");
+        std::fs::remove_file(app.join("package-lock.json")).unwrap();
+        std::fs::remove_file(app.join("yarn.lock")).unwrap();
+        // React Native in the root's node_modules
+        assert_eq!(super::rn_version(&app), None);
+        std::fs::create_dir_all(root.join("node_modules/react-native")).unwrap();
+        std::fs::write(root.join("node_modules/react-native/package.json"), r#"{"version": "0.88.2"}"#).unwrap();
+        assert_eq!(super::rn_version(&app), Some((0, 88)));
+        // a lock file in a directory above that is no package is not the app's
+        std::fs::remove_file(root.join("package.json")).unwrap();
+        assert_ne!(super::package_manager(&app), "bun");
         std::fs::remove_dir_all(&t).unwrap();
     }
 }
