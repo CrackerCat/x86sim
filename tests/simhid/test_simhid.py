@@ -88,7 +88,7 @@ class Rig:
 
 def recorded(text):
     """the lines compare.py reads (no NSArray dumps of assertions)"""
-    keep = ("== ", "add ", "remove ", "terminate ", "event ", "client ", "assert ", "gskb ", "registered ")
+    keep = ("== ", "add ", "remove ", "terminate ", "event ", "client ", "assert ", "gskb ", "registered ", "notify-register ")
     return "".join(l + "\n" for l in text.splitlines() if l.startswith(keep))
 
 

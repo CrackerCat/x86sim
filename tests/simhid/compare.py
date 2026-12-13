@@ -24,7 +24,7 @@ def cases(path):
                 order.append(name)
                 continue
             # only the recorded lines (an NSArray dump of an assertion continues on indented lines)
-            if re.match(r"^(add|remove|terminate|event|client|assert|gskb|registered) ", line):
+            if re.match(r"^(add|remove|terminate|event|client|assert|gskb|registered|notify-register) ", line):
                 out[name].append(UUID.sub('"<uuid>"', line))
     return order, out
 

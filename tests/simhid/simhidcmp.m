@@ -12,6 +12,7 @@
 //   client <event>                     IOHIDEventSystemClientDispatchEvent (an event no service took)
 //   assert <text>                      an NSAssert the framework hit (Apple's aborts backboardd there)
 //   gskb <attached> <country> <type>   GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType
+//   notify-register <name>             notify_register_dispatch (the darwin notifications it watches)
 // Services are named by their properties (page/usage, display), not their addresses, so two frameworks compare.
 //
 // Usage: simhidcmp <SimulatorHID binary> <cases file>   (cases: "<name> <hex of the message from offset 0x18>" per
@@ -212,6 +213,15 @@ static void r_ServiceTerminate(CFTypeRef s) { emit([NSString stringWithFormat:@"
 static void r_GSKeyboard(Boolean attached, uint8_t country, uint32_t type) {
 	emit([NSString stringWithFormat:@"gskb %d %u %u", attached, country, type]);
 }
+// darwin notifications the framework watches: recorded, with a token whose state reads 0 (a framework that takes its
+// own lock again from the first callout hangs here as it would in backboardd)
+static uint32_t r_notify_register_dispatch(const char* name, int* token, void* queue, void* handler) {
+	static int next = 0x5000;
+	*token = next++;
+	emit([NSString stringWithFormat:@"notify-register %s", name]);
+	return 0;
+}
+static uint32_t r_notify_get_state(int token, uint64_t* state) { *state = 0; return 0; }
 static mach_port_t reg_port;   // our IndigoHIDRegistrationPort
 static kern_return_t r_bootstrap_look_up(mach_port_t bp, const char* name, mach_port_t* p) {
 	if (!strcmp(name, "IndigoHIDRegistrationPort")) {
@@ -242,7 +252,8 @@ static void rebind(const char* path) {
 		{ "IOHIDEventSystemClientCreate", r_ClientCreate }, { "IOHIDEventSystemClientDispatchEvent", r_ClientDispatch },
 		{ "_IOHIDServiceGetSenderID", r_GetSenderID }, { "_IOHIDServiceTerminate", r_ServiceTerminate },
 		{ "GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType", r_GSKeyboard },
-		{ "bootstrap_look_up", r_bootstrap_look_up }, { "dlsym", r_dlsym },
+		{ "bootstrap_look_up", r_bootstrap_look_up }, { "notify_register_dispatch", r_notify_register_dispatch },
+		{ "notify_get_state", r_notify_get_state }, { "dlsym", r_dlsym },
 	};
 	const int n = sizeof map / sizeof map[0];
 	static void* from[16];

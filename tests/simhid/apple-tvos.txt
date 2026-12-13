@@ -1,11 +1,12 @@
-add ff00/10 id 0xacefade00000000 {PrimaryUsagePage: 65280, PrimaryUsage: 16, DeviceUsagePairs: [{DeviceUsage: 16, DeviceUsagePage: 65280}], VendorID: 76, ProductID: 614, PhysicalDeviceUniqueID: "261F8279-7F56-4007-A29F-7AC2E882EA22"}
-add c/1 id 0xacefade00000001 {PrimaryUsagePage: 12, PrimaryUsage: 1, DeviceUsagePairs: [{DeviceUsage: 1, DeviceUsagePage: 12}], VendorID: 76, ProductID: 614, PhysicalDeviceUniqueID: "261F8279-7F56-4007-A29F-7AC2E882EA22"}
-add d/5 id 0xacefade00000002 {PrimaryUsagePage: 13, PrimaryUsage: 5, DeviceUsagePairs: [{DeviceUsage: 5, DeviceUsagePage: 13}, {DeviceUsage: 12, DeviceUsagePage: 13}], VendorID: 76, ProductID: 614, PhysicalDeviceUniqueID: "261F8279-7F56-4007-A29F-7AC2E882EA22"}
+add ff00/10 id 0xacefade00000000 {PrimaryUsagePage: 65280, PrimaryUsage: 16, DeviceUsagePairs: [{DeviceUsage: 16, DeviceUsagePage: 65280}], VendorID: 76, ProductID: 614, PhysicalDeviceUniqueID: "65109103-1776-43A9-9439-117B45756A59"}
+add c/1 id 0xacefade00000001 {PrimaryUsagePage: 12, PrimaryUsage: 1, DeviceUsagePairs: [{DeviceUsage: 1, DeviceUsagePage: 12}], VendorID: 76, ProductID: 614, PhysicalDeviceUniqueID: "65109103-1776-43A9-9439-117B45756A59"}
+add d/5 id 0xacefade00000002 {PrimaryUsagePage: 13, PrimaryUsage: 5, DeviceUsagePairs: [{DeviceUsage: 5, DeviceUsagePage: 13}, {DeviceUsage: 12, DeviceUsagePage: 13}], VendorID: 76, ProductID: 614, PhysicalDeviceUniqueID: "65109103-1776-43A9-9439-117B45756A59"}
 add 1/5 id 0xacefade00000003 {PrimaryUsagePage: 1, PrimaryUsage: 5, DeviceUsagePairs: [{DeviceUsage: 5, DeviceUsagePage: 1}], Product: "Gamepad", PhysicalDeviceUniqueID: "SimulatedGamepad", GameControllerType: 1}
 add 1/6 id 0xacefade00000004 {PrimaryUsagePage: 1, PrimaryUsage: 6, DeviceUsagePairs: [{DeviceUsage: 6, DeviceUsagePage: 1}]}
 add ff00/72 id 0xacefade00000005 {PrimaryUsagePage: 65280, PrimaryUsage: 114, DeviceUsagePairs: [{DeviceUsage: 114, DeviceUsagePage: 65280}], Built-In: true}
 add ff00/71 id 0xacefade00000006 {PrimaryUsagePage: 65280, PrimaryUsage: 113, DeviceUsagePairs: [{DeviceUsage: 113, DeviceUsagePage: 65280}], Built-In: true}
 add ff00/6f id 0xacefade00000007 {PrimaryUsagePage: 65280, PrimaryUsage: 111, DeviceUsagePairs: [{DeviceUsage: 111, DeviceUsagePage: 65280}], Built-In: true}
+notify-register com.apple.coredevice.dtuhidd.active
 registered bits 0x1111 size 24 id 0
 == button_home_down
 assert Encountered HID event with unexpected target 51 not in known targets: (

@@ -73,7 +73,8 @@ Log: `<data>/var/log/x86sim-simhid.log` (also backboardd's stderr).
 
 What is checked equal, offline (`python3 tests/simhid/test_simhid.py`): `simhidcmp`, a guest program run under Darling
 without a phone, loads a SimulatorHID.framework, takes its imports of the IOKit / bootstrap / GraphicsServices calls
-(its `__got` slots), registers it, sends it messages and records what reaches IOKit. Both frameworks get the same
+(its `__got` slots) and the darwin notifications it watches, registers it, sends it messages and records what reaches
+IOKit. Both frameworks get the same
 messages: tests/indigo's goldens (SimulatorKit's own bytes from a Mac) after the host's touchscreen, then
 `tests/simhid/cases.c` (every button code, every service operation followed by events for that service, digitizer
 radii / quality / collections / parents, the game controller's limits and NaN, timestamps with and without the ns
@@ -82,7 +83,7 @@ gesture). Apple's answers are in `tests/simhid/apple-{ios,tvos,watchos,xros}.txt
 from the user's Apple parts; the tvOS, watchOS and visionOS frameworks run in the iOS runtime with their Mach-O
 platform set to the iOS simulator, as ours). Equal, on all four platforms (126 to 139 cases each): the services
 (order, registry IDs, every property), every event (type, every field, flags, phase, timestamp, children and their
-order), what goes to the event system's client, and the GraphicsServices calls.
+order), what goes to the event system's client, the GraphicsServices calls and the notifications watched.
 
 Where ours differs from Apple's, on purpose:
 - An event for a target Apple's has no service for (or a removed built-in touchscreen's) raises an
@@ -94,8 +95,13 @@ Where ours differs from Apple's, on purpose:
   properties it does not have and forwards what is set; there is no upstream here, so both answer nothing and set
   nothing.
 
-Not checked by the harness: what backboardd and the apps make of the events (the phone test plan in the PR), and
-behaviour over time inside backboardd (both handle a message as it comes, with no waits of their own).
+Not checked by the harness: what backboardd and the apps make of the events, and behaviour over time inside
+backboardd (both handle a message as it comes, with no waits of their own). Those were checked on phones (iPhone 17 Pro
+and iPhone Duo, iOS 27.2, 2026-12-12), Apple's and ours booted in turn on the same phone: taps, scrolling, long press,
+pinch / rotation / tap recognizers, the back swipe, the home indicator, Control Center and Notification Center,
+typing with Shift and Cmd, key-to-screen latency (the first keys of a boot and after a minute idle), the volume and
+lock buttons, the App Switcher, orientation and the Duo's fold, half open, unfold and inner-screen touches: the same
+results with both.
 
 ## Indigo messages (CoreSimulator 1174.21, Xcode 27.2)
 

@@ -4,6 +4,7 @@ add 1/6 id 0xacefade00000002 {PrimaryUsagePage: 1, PrimaryUsage: 6, DeviceUsageP
 add ff00/72 id 0xacefade00000003 {PrimaryUsagePage: 65280, PrimaryUsage: 114, DeviceUsagePairs: [{DeviceUsage: 114, DeviceUsagePage: 65280}], Built-In: true}
 add ff00/71 id 0xacefade00000004 {PrimaryUsagePage: 65280, PrimaryUsage: 113, DeviceUsagePairs: [{DeviceUsage: 113, DeviceUsagePage: 65280}], Built-In: true}
 add ff00/6f id 0xacefade00000005 {PrimaryUsagePage: 65280, PrimaryUsage: 111, DeviceUsagePairs: [{DeviceUsage: 111, DeviceUsagePage: 65280}], Built-In: true}
+notify-register com.apple.coredevice.dtuhidd.active
 registered bits 0x1111 size 24 id 0
 == create-digitizers
 add d/4@x86Sim-main-display id 0xacefade00000006 {PrimaryUsagePage: 13, PrimaryUsage: 4, DeviceUsagePairs: [{DeviceUsage: 4, DeviceUsagePage: 13}], Built-In: true, DisplayIntegrated: true, displayUUID: "x86Sim-main-display"}

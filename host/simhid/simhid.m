@@ -389,6 +389,9 @@ static void manager_init(void) {
 	add_fixed(@"SelectionStreamService", pairs_props(@[ @[ @0xff00, @0x71 ] ], 0xff00, 0x71, builtin), sel_t, 1);
 	add_fixed(@"ManipulatorService", pairs_props(@[ @[ @0xff00, @0x6f ] ], 0xff00, 0x6f, builtin), man_t, 1);
 	load_dynamic();
+}
+// dtuhidd's state: read now and at each change (not under mgr_mu: dtuhidd_changed takes it)
+static void watch_dtuhidd(void) {
 	int tok;
 	if (notify_register_dispatch("com.apple.coredevice.dtuhidd.active", &tok, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
 			^(int t) { dtuhidd_changed(t); }) == NOTIFY_STATUS_OK)
@@ -791,6 +794,7 @@ static bool register_port(void) {
 	pthread_mutex_lock(&mgr_mu);
 	manager_init();
 	pthread_mutex_unlock(&mgr_mu);
+	watch_dtuhidd();
 	if (x86sim_hinge_wanted()) { x86sim_hinge_add(system); slog("hinge and relay services added (two integrated displays)"); }
 	if (!register_port()) {
 		if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ESRCH userInfo:nil];
