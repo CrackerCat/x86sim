@@ -226,7 +226,33 @@ pub fn install_darling(say: &dyn Fn(&str)) -> Result<()> {
         Some(126) | Some(127) => anyhow::bail!("not authorized (the password dialog was cancelled or refused)"),
         _ => anyhow::bail!("install failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
     }
+    relink_prefix(&repo_root(), Path::new(OPT_DARLING))?;
     anyhow::ensure!(darling_state() == DarlingState::Ready, "installed, but {} is not ready ({:?})", OPT_DARLING, darling_state());
+    Ok(())
+}
+
+/// The data dir's darling-prefix at the Darling just installed, as AppRun links it when x86Sim starts: relative, to the
+/// versioned folder /opt/x86sim/darling points at. The install switched that link; a prefix AppRun made before still
+/// points at the previous folder until x86Sim starts again, and the check after the install read its old id (#368).
+/// Only a system-mode prefix (userns and nonroot ones are the AppImage's own copy) that is a link or missing
+fn relink_prefix(data: &Path, opt: &Path) -> Result<()> {
+    let link = data.join("darling-prefix");
+    if link.join(".x86sim-userns").exists() || link.join(".x86sim-nonroot").exists() {
+        return Ok(());
+    }
+    if link.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink()) {
+        return Ok(());
+    }
+    let target = relative(&opt.canonicalize().with_context(|| opt.display().to_string())?, &data.canonicalize()?);
+    if std::fs::read_link(&link).is_ok_and(|t| t == target) {
+        return Ok(());
+    }
+    let tmp = data.join(format!(".darling-prefix.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(&target, &tmp)?;
+    std::fs::rename(&tmp, &link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
     Ok(())
 }
 
@@ -584,6 +610,48 @@ pub fn needed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After the Darling update (#368): a system prefix follows /opt/x86sim/darling to the new folder, relative as AppRun
+    /// makes it; a userns prefix and a real directory are left alone
+    #[test]
+    fn darling_prefix_follows_the_install() {
+        use std::os::unix::fs::symlink;
+        let t = crate::aot::scratch().join(format!("darling-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (opt, data) = (t.join("opt"), t.join("data"));
+        for v in ["darling-old", "darling-new"] {
+            std::fs::create_dir_all(opt.join(v).join("bin")).unwrap();
+            std::fs::write(opt.join(v).join(".x86sim-complete"), v).unwrap();
+        }
+        std::fs::create_dir_all(&data).unwrap();
+        symlink("darling-new", opt.join("darling")).unwrap();
+        let prefix = data.join("darling-prefix");
+        let id = || std::fs::read_to_string(prefix.join(".x86sim-complete")).unwrap();
+        // as AppRun linked it before the install
+        symlink("../opt/darling-old", &prefix).unwrap();
+        super::relink_prefix(&data, &opt.join("darling")).unwrap();
+        assert_eq!(std::fs::read_link(&prefix).unwrap(), Path::new("../opt/darling-new"));
+        assert_eq!(id(), "darling-new");
+        super::relink_prefix(&data, &opt.join("darling")).unwrap();
+        assert_eq!(std::fs::read_link(&prefix).unwrap(), Path::new("../opt/darling-new"));
+        // none yet
+        std::fs::remove_file(&prefix).unwrap();
+        super::relink_prefix(&data, &opt.join("darling")).unwrap();
+        assert_eq!(id(), "darling-new");
+        // userns: the AppImage's copy stays
+        std::fs::remove_file(&prefix).unwrap();
+        std::fs::create_dir_all(data.join("app/darling-userns")).unwrap();
+        std::fs::write(data.join("app/darling-userns/.x86sim-userns"), "").unwrap();
+        symlink("app/darling-userns", &prefix).unwrap();
+        super::relink_prefix(&data, &opt.join("darling")).unwrap();
+        assert_eq!(std::fs::read_link(&prefix).unwrap(), Path::new("app/darling-userns"));
+        // a directory of its own (a dev checkout's prefix)
+        std::fs::remove_file(&prefix).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        super::relink_prefix(&data, &opt.join("darling")).unwrap();
+        assert!(prefix.symlink_metadata().unwrap().is_dir());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 
     #[test]
     fn apparmor_userns_sysctl_parsing() {
