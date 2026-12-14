@@ -66,28 +66,11 @@ fn pnpm_packages(yaml: &str) -> Vec<String> {
 }
 
 /// Whether REL (a directory's path from a workspace root) is a member by the root's GLOBS: one matches it and none of
-/// the "!" ones does. `*` and `?` match within a path's part, `**` any number of parts
+/// the "!" ones does
 fn member(globs: &[String], rel: &Path) -> bool {
     let rel: Vec<&str> = rel.iter().filter_map(|s| s.to_str()).collect();
-    let hit = |g: &str| glob(&g.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>(), &rel);
+    let hit = |g: &str| crate::dev::glob::path_matches(g, &rel);
     globs.iter().any(|g| !g.starts_with('!') && hit(g)) && !globs.iter().any(|g| g.strip_prefix('!').is_some_and(hit))
-}
-
-fn glob(g: &[&str], p: &[&str]) -> bool {
-    match g.split_first() {
-        None => p.is_empty(),
-        Some((&"**", rest)) => (0..=p.len()).any(|i| glob(rest, &p[i..])),
-        Some((s, rest)) => p.split_first().is_some_and(|(q, p)| part(s.as_bytes(), q.as_bytes()) && glob(rest, p)),
-    }
-}
-
-fn part(g: &[u8], s: &[u8]) -> bool {
-    match g.split_first() {
-        None => s.is_empty(),
-        Some((b'*', rest)) => (0..=s.len()).any(|i| part(rest, &s[i..])),
-        Some((b'?', rest)) => !s.is_empty() && part(rest, &s[1..]),
-        Some((c, rest)) => s.first() == Some(c) && part(rest, &s[1..]),
-    }
 }
 
 /// The JavaScript package manager the app uses (its lock file, or its workspace's)
