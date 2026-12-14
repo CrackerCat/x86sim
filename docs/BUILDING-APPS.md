@@ -42,6 +42,10 @@ user wins). `x86sim dev status` shows which compiler is in use. The fixes:
   closure or a `#Preview` body), as Xcode 27.2's compiler does; swift.org's does that only for a local variable, so
   `$x` in such a struct inside `#Preview { }` is not found (WordPress, Productivity Pro).
 
+The linker is LLVM's `ld64.lld` from the SDK bundle, unchanged; in a `-dead_strip` link (xcbuild's and Swift Build's
+unless a project sets `DEAD_CODE_STRIPPING = NO`) a symbol that two static libraries define links, the first definition
+kept, as in Xcode (lld alone stops on it), with an `ld: warning: duplicate symbol` line (docs/WORKAROUNDS.md, app toolchain).
+
 ## What a project can be
 
 `x86sim dev build` / `run` detect the project's kind (the first rule that matches wins: the table's order, core

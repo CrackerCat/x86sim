@@ -70,6 +70,12 @@ coverage), **F** = faithful fix listed for contrast because it replaced an earli
 | **Apps give up CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER** (container bundles' executables and the XCTest agent) | linux/arm64jit host.cpp (`drop_dac_caps`; `X86SIM_A64_DAC_CAPS=1` keeps them) | Only the userns mode has them to give: its container is uid 0 of the holder's user namespace with every capability in it, so chmod 000 / 555 never denied an app anything (#297). Faithful: the container's programs as the user's ids in a user namespace of their own, as Darling's own Rootless mode runs launchd (darlingserver `enter_user_ids_namespace`). |
 | Runtime symlinks that 7-Zip skips or writes empty | core runtimefetch.rs | Made again from the image's own listing after extraction (DEVELOPMENT.md setup step 2). |
 
+## Workarounds in the app toolchain (W)
+
+| Workaround | Where | Why / faithful alternative |
+|---|---|---|
+| **Duplicate symbols from static libraries taken in a `-dead_strip` link** (each later definition made weak in a copy of its archive and the link run again, the first one kept, an `ld: warning: duplicate symbol` line each; two object files, or a link without `-dead_strip`, stay an error; a project's `DEAD_CODE_STRIPPING = NO` makes them errors again) | core dev/shims.rs `link_dead_strip`, for Swift Build's links (`llvm@swiftbuild`) and xcbuild's (`ld64.lld@xcbuild`) | Apple's ld links these and ld64.lld refuses every duplicate (Element X's MatrixRTC and composer, an Expo app's two Rust staticlibs: `rust_eh_personality`). The link runs as given first; lld runs again only when it failed on such duplicates alone. Whether Apple's ld prints a warning for them is not checked yet (no Mac was reachable): the warning line is x86Sim's. Faithful: ld64.lld taking such duplicates itself as Apple's ld does (a patch in the toolset's LLVM), checked against Apple's ld on `$X86SIM_MAC`. |
+
 ## Diagnostics that change behaviour only when enabled (opt-in)
 
 `host/simshim/diag/*` (via `X86SIM_INSERT`), `X86SIM_SHIMLOG`, `X86SIM_JOBLOG` (default on in the boot),
