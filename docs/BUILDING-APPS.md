@@ -42,6 +42,10 @@ user wins). `x86sim dev status` shows which compiler is in use. The fixes:
   closure or a `#Preview` body), as Xcode 27.2's compiler does; swift.org's does that only for a local variable, so
   `$x` in such a struct inside `#Preview { }` is not found (WordPress, Productivity Pro).
 
+The linker is LLVM's `ld64.lld` from the SDK bundle, unchanged; in a `-dead_strip` link (xcbuild's and Swift Build's
+unless a project sets `DEAD_CODE_STRIPPING = NO`) a symbol that two static libraries define links, the first definition
+kept, as in Xcode (lld alone stops on it), with an `ld: warning: duplicate symbol` line (docs/WORKAROUNDS.md, app toolchain).
+
 ## What a project can be
 
 `x86sim dev build` / `run` detect the project's kind (the first rule that matches wins: the table's order, core
@@ -58,7 +62,7 @@ the `.app`.
 | Capacitor, Ionic | `package.json` with `@capacitor/ios` (or `@capacitor/core` and a `capacitor.config.*`) | `npx cap add/sync ios` writes the Xcode project, then the Xcode build | swiftbuild; node / npm | `tests/dev/shells_e2e.py` |
 | Cordova | `package.json` with `cordova-ios`, and `config.xml` | `cordova prepare ios`, then the Xcode build | swiftbuild; node / npm | `tests/dev/shells_e2e.py` |
 | NativeScript | `package.json` with `@nativescript/ios` | `x86sim tool ns` prepares `platforms/ios` with a Linux-built metadata generator, then the Xcode build | swiftbuild; node / npm | `tests/dev/shells_e2e.py` |
-| React Native, Expo | `package.json` with `react-native` / `expo` | npm install, `expo prebuild`, `pod install`, the CocoaPods workspace built by `x86sim tool xcbuild`; iPhone and iPad only | cocoapods; node / npm | `tests/dev/rn_e2e.py` (a fresh Expo app, a bare React Native app) |
+| React Native, Expo | `package.json` with `react-native` / `expo` | the package install (npm or the app's own package manager: notes below), `expo prebuild`, `pod install`, the CocoaPods workspace built by `x86sim tool xcbuild`; iPhone and iPad only | cocoapods; node / npm | `tests/dev/rn_e2e.py` (a fresh Expo app, a bare React Native app) |
 | Rust | `Cargo.toml` (or `src-tauri/Cargo.toml`) with a `[package]` name | cargo for `aarch64-apple-ios-sim` with the Darwin SDK and `ld64.lld`, then the `.app`; settings in `[package.metadata.ios]` | none with rustup: `x86sim dev setup` adds its iOS targets (`x86sim dev setup rust` to retry) | `tests/dev/rust_e2e.py`: UIKit through objc2, Tauri 2, Dioxus mobile, Bevy |
 | Bazel `rules_apple` | `MODULE.bazel` / `WORKSPACE` naming rules_apple | does not build on Linux yet; `x86sim dev build` names the reason (`tools/dev/bazel/README.md`) | | `tests/dev/deps_e2e.py` (the refusal) |
 | Tuist | `Project.swift` importing ProjectDescription | the manifests evaluated with Tuist's ProjectDescription built for Linux, the project written by XcodeGen, then the Xcode build | `x86sim dev setup tuist` (needs xcodegen) | `tests/dev/deps_e2e.py` |
@@ -99,6 +103,12 @@ Notes per toolchain:
   their own; SiriKit intent definitions get their Swift from `x86sim tool intentbuilderc`); it is not needed to build
   one. What it cannot carry over (CocoaPods, ObjC sources, run-script phases, unmapped settings, Interface Builder
   files `ibtool` refuses) is one `warning:` line each.
+- **JavaScript apps** (Capacitor, Cordova, NativeScript, React Native, Expo). Without a `node_modules` (the app's, or
+  its workspace root's) the build installs the packages with the package manager the app uses, as on a Mac: the pnpm
+  or yarn package.json's `packageManager` (or `devEngines.packageManager`) pins, run by Corepack, else the one whose
+  lock file is in the app's directory or in the root of a workspace that lists it (`workspaces` in package.json,
+  `packages` in pnpm-workspace.yaml), else npm, under the Node an `.nvmrc` / `.node-version` in the app's directory
+  or above pins (mise's install of it when the one on PATH is another).
 - **React Native and Expo.** Debug builds load their JavaScript from Metro on the host, which the devices reach as
   their own localhost (port 8081; Metro listens on 127.0.0.1 only, not on the network); `x86sim dev run` starts it and edits arrive by Fast Refresh. `x86sim dev reload`
   reloads the JavaScript (`r` in Metro), `x86sim dev metro DIR --stop` ends Metro. `x86sim dev device` makes a

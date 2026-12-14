@@ -7,8 +7,10 @@
 //!    Linux one (its module maps collide with the iOS SDK's). <base>/toolchain is a view with copies of lldb, lldb-dap
 //!    and liblldb (reflinks where the file system has them) whose usr/lib/swift is the Darwin resource dir.
 //! 3. swift.org's Ubuntu 24.04 toolchain links libraries newer distributions dropped (libxml2.so.2, and the ICU 74 it
-//!    links: Ubuntu 26.04 has libxml2.so.16, #296). The ones the host lacks (ldd) come from Ubuntu 24.04's packages,
-//!    pinned by sha256 (tools/dev/pins.toml [lldb_libs]), into <base>/lib, used through LD_LIBRARY_PATH for lldb only.
+//!    links: libxml2 2.14 is libxml2.so.16, #296). Ubuntu 26.04 gets swift.org's 26.04 build (#377), so this is for a
+//!    24.04 build an older x86Sim installed there and for other distributions on the 24.04 build. The ones the host
+//!    lacks (ldd) come from Ubuntu 24.04's packages, pinned by sha256 (tools/dev/pins.toml [lldb_libs]), into
+//!    <base>/lib, used through LD_LIBRARY_PATH for lldb only.
 use crate::aot::repo_root;
 use crate::dev::{dev_home, sdk_bundle};
 use anyhow::{bail, ensure, Context, Result};
@@ -439,7 +441,7 @@ fn setup_one(usr: &Path, say: &mut dyn FnMut(&str)) -> Result<SwiftLldb> {
     };
     // liblldb needs libswiftCore (its RUNPATH points into the view, whose lib/swift is the Darwin dir)
     let swift_libs = [usr.join("lib/swift/linux"), usr.join("lib/swift/host/compiler")];
-    // what the host lacks of the libraries it was built against (libxml2.so.2 on Ubuntu 26.04): from Ubuntu 24.04's
+    // what the host lacks of the libraries it was built against (libxml2.so.2 beside libxml2 2.14+): from Ubuntu 24.04's
     // packages; a library a package brings may need another (libxml2.so.2: ICU 74), hence a few rounds
     for _ in 0..3 {
         let missing = missing_libs(&usr.join("bin/lldb"), &[info.ld_library_path.as_slice(), swift_libs.as_slice()].concat());

@@ -576,10 +576,18 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     let (w, h, stride) = (f.w, f.h, f.stride);
     let ffmpeg = |args: &[&str]| std::process::Command::new("ffmpeg").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
     let encoders = ffmpeg(&["-hide_banner", "-encoders"]).context("x86sim io recordVideo: ffmpeg")?;
-    let enc = if String::from_utf8_lossy(&encoders.stdout).contains(hw) { hw } else { sw };
+    let (cw, ch) = (w - w % 2, h - h % 2);
+    // a one-frame encode at the recording's size and pixel format: what the encoder must manage for this file
+    let works = |enc: &str| {
+        let size = format!("color=c=black:s={cw}x{ch}");
+        ffmpeg(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &size, "-frames:v", "1", "-c:v", enc, "-pix_fmt", "yuv420p", "-f", "null", "-"])
+            .is_ok_and(|o| o.status.success())
+    };
+    let forced = std::env::var("X86SIM_RECORD_ENCODER").ok().filter(|e| !e.is_empty());
+    let enc = forced.as_deref().unwrap_or_else(|| pick_encoder(&String::from_utf8_lossy(&encoders.stdout), hw, sw, &works));
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{h}", stride / 4), "-r", &o.fps.to_string()])
-        .args(["-i", "-", "-vf", &format!("crop={}:{}:0:0", w - w % 2, h - h % 2), "-c:v", enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+        .args(["-i", "-", "-vf", &format!("crop={cw}:{ch}:0:0"), "-c:v", enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
         .arg(out)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null());
@@ -594,8 +602,14 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     }
     let mut ff = cmd.spawn().context("x86sim io recordVideo: ffmpeg")?;
     say(&format!("x86sim: recording {} (Ctrl-C to stop)", out.display()));
+    // an ffmpeg that gives up (an encoder that fails) closes its input: the next frame must fail the write, not end
+    // this process by SIGPIPE (the CLI keeps its default action) before it can say the recording failed
+    // SAFETY: signal() with SIG_IGN; the previous action is put back below
+    let sigpipe = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let mut stdin = ff.stdin.take();
     let (mut frame, mut seq, mut n) = (f.bgra, f.seq, 0u64);
+    // ffmpeg closed its input (it gave up: an encoder that fails), as opposed to stop() before the first frame
+    let mut refused = false;
     let period = Duration::from_secs_f64(1.0 / o.fps.max(1) as f64);
     let t0 = Instant::now();
     let mut next = t0;
@@ -607,6 +621,7 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
             }
         }
         if stdin.as_mut().is_none_or(|i| i.write_all(&frame).is_err()) {
+            refused = true;
             break;
         }
         n += 1;
@@ -619,9 +634,27 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
         }
     }
     drop(stdin);
-    let _ = ff.wait();
-    say(&format!("x86sim: wrote {} ({n} frames, {:.1} s)", out.display(), n as f64 / o.fps.max(1) as f64));
+    // SAFETY: restores the action signal() returned above
+    unsafe { libc::signal(libc::SIGPIPE, sigpipe) };
+    let status = ff.wait().context("x86sim io recordVideo: ffmpeg")?;
+    // a failed encode leaves an empty file: say so instead of "wrote" (#371)
+    let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    anyhow::ensure!(n > 0 || refused, "x86sim io recordVideo: stopped before the first frame: nothing written to {}", out.display());
+    anyhow::ensure!(
+        status.success() && size > 0,
+        "x86sim io recordVideo: ffmpeg ({enc}) wrote nothing to {} ({status}); X86SIM_RECORD_ENCODER={sw} takes the software encoder",
+        out.display()
+    );
+    // record::stop reads the length from the last "(<n> frames, <s> s)" of this line (wrote_secs)
+    say(&format!("x86sim: wrote {} with {enc} ({n} frames, {:.1} s)", out.display(), n as f64 / o.fps.max(1) as f64));
     Ok(n)
+}
+
+/// The encoder to record with: the hardware one when ffmpeg lists it and it `works` (encodes a frame), else the software
+/// one. A listed encoder is not a usable one: distro ffmpeg builds list nvenc, qsv and vaapi encoders whether or not the
+/// hardware is there, and h264_nvenc on a host without an NVIDIA GPU wrote a 0-byte MP4 (#371).
+fn pick_encoder<'a>(listed: &str, hw: &'a str, sw: &'a str, works: &dyn Fn(&str) -> bool) -> &'a str {
+    if listed.split_whitespace().any(|w| w == hw) && works(hw) { hw } else { sw }
 }
 
 /// simctl spawn's program in the simulator: a path in its root (a Darling /Volumes/SystemRoot path), or a name looked
@@ -922,6 +955,18 @@ mod tests {
         let d = std::env::temp_dir().join(format!("simctl-test-{tag}-{}-{}", std::process::id(), rand_hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn record_takes_a_listed_hardware_encoder_only_when_it_encodes() {
+        let listed = " V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n V....D libx264              libx264 H.264 / AVC";
+        // #371: listed by a distro ffmpeg on a host without the GPU, and failing a test encode: the software encoder
+        assert_eq!(pick_encoder(listed, "h264_nvenc", "libx264", &|_| false), "libx264");
+        assert_eq!(pick_encoder(listed, "h264_nvenc", "libx264", &|e| e == "h264_nvenc"), "h264_nvenc");
+        // not listed: never probed
+        assert_eq!(pick_encoder(" V....D libx264  libx264", "h264_nvenc", "libx264", &|_| panic!("probed an unlisted encoder")), "libx264");
+        // a name that only contains it (h264_nvenc_x) is not it
+        assert_eq!(pick_encoder(" V....D h264_nvenc_x  x", "h264_nvenc", "libx264", &|_| true), "libx264");
     }
 
     #[test]

@@ -603,6 +603,327 @@ __attribute__((constructor)) static void shim_ev_init(void)
 	if (getenv("X86SIM_XR_EVLOG")) _dyld_register_func_for_add_image(ev_added);
 }
 
+// x86Sim: Metal libraries built for a device. x86Sim runs device builds (.ipa, .xcarchive, a device .app): their
+// precompiled metallibs (Rive's in Duolingo, Unity's, an app's default.metallib) hold AIR with a device triple
+// (air64-apple-ios<version>). The simulator runtime's compiler takes only a "-simulator" triple:
+// MTLCompilerObject::readModuleFromBinaryRequest (MTLCompiler.framework) fails every function of such a library with
+// "Target OS is incompatible: library was not compiled for the simulator", so the app's pipelines are never made and
+// what they draw stays empty. On Apple's simulator the app would have been rebuilt for the simulator target, which
+// changes the triple and nothing else in the AIR. The same compiler function first applies the library's override
+// triple (-[_MTLLibrary setOverrideTriple:], MTLLibraryData's overrideTriple), so a library whose metallib header does
+// not say it was built for a simulator gets this platform's simulator triple, the version taken from the header (older
+// metallibs, format 2.4 and before, record no target: the platform's minimum is used). A library the app gave an
+// override triple itself, and libraries already built for a simulator, are left as they are.
+// X86SIM_METAL_RETARGET=0: off. X86SIM_METAL_RETARGET=log: also log every library it looks at.
+#if TARGET_OS_TV
+#define SHIM_AIR_OS "tvos"
+#define SHIM_AIR_MIN "13.0.0"
+#elif TARGET_OS_WATCH
+#define SHIM_AIR_OS "watchos"
+#define SHIM_AIR_MIN "6.0.0"
+#elif TARGET_OS_VISION
+#define SHIM_AIR_OS "xros"
+#define SHIM_AIR_MIN "1.0.0"
+#else
+#define SHIM_AIR_OS "ios"
+#define SHIM_AIR_MIN "13.0.0"
+#endif
+// visionOS device builds record their own target (0x8b), past the range of the other device platforms
+#if TARGET_OS_VISION
+#define SHIM_AIR_XROS_DEVICE(os) ((os) == 0x8b)
+#else
+#define SHIM_AIR_XROS_DEVICE(os) false
+#endif
+static id (*shim_mtllib_init_orig)(id, SEL, void*, id);
+static int shim_mtllib_log;
+// The metallib header's target OS byte (offset 11): 0 = not recorded, else 0x80 | the LC_BUILD_VERSION platform:
+// 0x81-0x86 = macOS, iOS, tvOS, watchOS, bridgeOS, Mac Catalyst; 0x87-0x89 = the iOS, tvOS and watchOS simulators;
+// 0x8b / 0x8c = visionOS and its simulator (taken as a device target only in visionOS's build). Returns false when the
+// library needs no override (a simulator target, or a header this does not know).
+static bool shim_mtllib_triple(id lib, char* out, size_t n, unsigned* target)
+{
+	*target = 0xff;
+	id data = class_respondsToSelector(object_getClass(lib), sel_registerName("libraryDataContents"))
+		? ((id (*)(id, SEL)) objc_msgSend)(lib, sel_registerName("libraryDataContents")) : nil;
+	if (!data)
+		return false;
+	const uint8_t* h = NULL;
+	size_t len = 0;
+	dispatch_data_t map = NULL;
+	if (class_respondsToSelector(object_getClass(data), sel_registerName("bytes"))) {
+		h = ((const void* (*)(id, SEL)) objc_msgSend)(data, sel_registerName("bytes"));
+		len = ((size_t (*)(id, SEL)) objc_msgSend)(data, sel_registerName("length"));
+	} else {
+		const void* p = NULL;
+		map = dispatch_data_create_map((dispatch_data_t) data, &p, &len);
+		h = p;
+	}
+	bool ok = false;
+	if (h && len >= 16 && memcmp(h, "MTLB", 4) == 0) {
+		unsigned os = h[11], major = h[12] | h[13] << 8, minor = h[14] | h[15] << 8;
+		*target = os;
+		if (os == 0 || (os >= 0x81 && os <= 0x86) || SHIM_AIR_XROS_DEVICE(os)) {
+			if (os == 0 || major == 0)
+				snprintf(out, n, "air64-apple-" SHIM_AIR_OS SHIM_AIR_MIN "-simulator");
+			else
+				snprintf(out, n, "air64-apple-" SHIM_AIR_OS "%u.%u.0-simulator", major, minor);
+			ok = true;
+		}
+	}
+	if (map)
+		dispatch_release(map);
+	return ok;
+}
+static id shim_mtllib_init(id self, SEL sel, void* container, id device)
+{
+	self = shim_mtllib_init_orig(self, sel, container, device);
+	if (!self)
+		return self;
+	SEL ot = sel_registerName("overrideTriple");
+	if (((id (*)(id, SEL)) objc_msgSend)(self, ot))
+		return self;  // the app chose one
+	if (class_respondsToSelector(object_getClass(self), sel_registerName("isStub"))
+		&& ((BOOL (*)(id, SEL)) objc_msgSend)(self, sel_registerName("isStub")))
+		return self;
+	char triple[96];
+	unsigned target;
+	if (!shim_mtllib_triple(self, triple, sizeof triple, &target)) {
+		if (shim_mtllib_log)
+			fprintf(stderr, "simshim: Metal library %p: target %#x, left as it is\n", (void*) self, target);
+		return self;
+	}
+	id s = ((id (*)(Class, SEL, const char*)) objc_msgSend)(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), triple);
+	((void (*)(id, SEL, id)) objc_msgSend)(self, sel_registerName("setOverrideTriple:"), s);
+	static int n;
+	if (shim_mtllib_log || n++ < 3)
+		fprintf(stderr, "simshim: Metal library %p built for a device (target %#x): override triple %s\n", (void*) self, target, triple);
+	return self;
+}
+// The Metal hooks go in once their class is there: from dyld's add-image callback, or after a dlopen (shim_metal_dlopen).
+// Installed at most once (a second method_setImplementation would make the hook call itself): the flag is taken
+// atomically, as a dlopen on another thread can race the callback.
+static bool shim_mtllib_on, shim_mtllib_done;
+static void shim_mtllib_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	if (__atomic_load_n(&shim_mtllib_done, __ATOMIC_ACQUIRE))
+		return;
+	Class c = objc_getClass("_MTLLibrary");
+	Method m = c ? class_getInstanceMethod(c, sel_registerName("initWithLibraryContainer:device:")) : NULL;
+	if (!m || !class_getInstanceMethod(c, sel_registerName("setOverrideTriple:")))
+		return;
+	if (__atomic_exchange_n(&shim_mtllib_done, true, __ATOMIC_ACQ_REL))
+		return;
+	// the original first: once the hook is visible another thread may call it
+	shim_mtllib_init_orig = (void*) method_getImplementation(m);
+	method_setImplementation(m, (IMP) shim_mtllib_init);
+}
+__attribute__((constructor)) static void shim_mtllib_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_RETARGET");
+	if (e && strcmp(e, "0") == 0)
+		return;
+	shim_mtllib_log = e && strcmp(e, "log") == 0;
+	shim_mtllib_on = true;
+	_dyld_register_func_for_add_image(shim_mtllib_added);
+}
+
+// x86Sim: colour attachments read in fragment shaders (framebuffer fetch) in device builds. Every iPhone GPU can read
+// the render target, so a device build may do it without asking (Rive's renderer in a device build always does).
+// The simulator runtime's compiler refuses such a function: MTLCompilerObject::runFragmentPasses passes a flag from
+// the request (bit 29 of its header's word 1) to MTLCheckPixelFormatValidPass::checkPixelFormatValid, and without it
+// formatIsValid fails an [[color(n)]] input with "reading from a rendertarget is not supported", so the pipeline is
+// never made. x86Sim's GPU stand-in can read them: metal2vulkan takes the colour attachments' formats from the
+// pipeline and reads them as input attachments (docs/METAL.md, "Render path"). In MTLCompiler that flag's load,
+// ubfx w4, w8, #29, #1 between ldr w8, [x8, #4] and ldr x1, [x1, #0x30] (one place in iOS 27.2's), becomes
+// mov w4, #1: the check of the formats themselves still runs. A compiler without that sequence is left unpatched.
+// X86SIM_METAL_FBFETCH=0: off.
+static void shim_mtlc_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) slide;
+	static bool done;
+	if (done)
+		return;
+	Dl_info info;
+	if (!dladdr(mh, &info) || !info.dli_fname)
+		return;
+	const char* suffix = "/MTLCompiler.framework/MTLCompiler";
+	size_t nl = strlen(info.dli_fname), sl = strlen(suffix);
+	if (nl < sl || strcmp(info.dli_fname + nl - sl, suffix))
+		return;
+	done = true;
+	unsigned long size = 0;
+	uint32_t* text = (uint32_t*) getsectiondata((const struct mach_header_64*) mh, "__TEXT", "__text", &size);
+	uint32_t* hit = NULL;
+	int hits = 0;
+	for (unsigned long i = 0; text && i + 3 <= size / 4; i++)
+		if (text[i] == 0xb9400508u && text[i + 1] == 0x531d7504u && text[i + 2] == 0xf9401821u) {
+			hit = &text[i + 1];
+			hits++;
+		}
+	if (hits != 1) {
+		fprintf(stderr, "simshim: MTLCompiler render-target read flag: %d matches, not patched\n", hits);
+		return;
+	}
+	uintptr_t page = (uintptr_t) hit & ~(uintptr_t) 4095;
+	if (mprotect((void*) page, 4096, PROT_READ | PROT_WRITE) != 0) {
+		fprintf(stderr, "simshim: MTLCompiler render-target read flag: mprotect %d\n", errno);
+		return;
+	}
+	*hit = 0x52800024u;  // mov w4, #1
+	mprotect((void*) page, 4096, PROT_READ | PROT_EXEC);
+	// The runtime's code is translated ahead of time, and the translator finds an AOT block to drop only by its first
+	// instruction: invalidate from up to 4 KB before the patch, so the block holding it (it starts after the last
+	// branch before it) is dropped too, not only blocks that start at the patched instruction.
+	// (x86sim/dynarmic#7 makes the translator drop every block overlapping the range: then this goes back to 4 bytes)
+	size_t back = (size_t) ((uintptr_t) hit - (uintptr_t) text);
+	if (back > 4096)
+		back = 4096;
+	sys_icache_invalidate((char*) hit - back, back + 4);
+	fprintf(stderr, "simshim: MTLCompiler allows colour attachment reads (framebuffer fetch)\n");
+}
+__attribute__((constructor)) static void shim_mtlc_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_FBFETCH");
+	if (e && strcmp(e, "0") == 0)
+		return;
+	_dyld_register_func_for_add_image(shim_mtlc_added);
+}
+
+// x86Sim: Metal pipelines the compiler refuses, in any process: one line each on stderr (the app's console:
+// `x86sim launch --console`, `x86sim logs`), with the functions and the compiler's message. Most apps drop such an error
+// without a word and draw nothing, as Duolingo's Rive views did on device-built shaders; first 30 per process.
+// X86SIM_METAL_ERRLOG=0: off.
+static int shim_mtlerr_n;
+static const char* shim_objc_str(id o)
+{
+	return o ? ((const char* (*)(id, SEL)) objc_msgSend)(o, sel_registerName("UTF8String")) : NULL;
+}
+static const char* shim_fn_name(id desc, const char* getter)
+{
+	id fn = desc ? ((id (*)(id, SEL)) objc_msgSend)(desc, sel_registerName(getter)) : nil;
+	const char* s = fn ? shim_objc_str(((id (*)(id, SEL)) objc_msgSend)(fn, sel_registerName("name"))) : NULL;
+	return s ? s : "-";
+}
+static void shim_mtlerr_say(const char* kind, id desc, bool render, id err)
+{
+	if (!err || __atomic_fetch_add(&shim_mtlerr_n, 1, __ATOMIC_RELAXED) >= 30)
+		return;
+	const char* msg = shim_objc_str(((id (*)(id, SEL)) objc_msgSend)(err, sel_registerName("localizedDescription")));
+	if (render)
+		fprintf(stderr, "simshim: Metal %s pipeline refused (vertex %s, fragment %s): %s\n", kind,
+			shim_fn_name(desc, "vertexFunction"), shim_fn_name(desc, "fragmentFunction"), msg ? msg : "?");
+	else
+		fprintf(stderr, "simshim: Metal %s pipeline refused (%s): %s\n", kind, shim_fn_name(desc, "computeFunction"), msg ? msg : "?");
+}
+static id (*shim_rps_orig)(id, SEL, id, id*);
+static id shim_rps(id self, SEL sel, id desc, id* err)
+{
+	id e = nil;
+	id r = shim_rps_orig(self, sel, desc, err ? err : &e);
+	if (!r)
+		shim_mtlerr_say("render", desc, true, err ? *err : e);
+	return r;
+}
+static id (*shim_rpso_orig)(id, SEL, id, unsigned long, id*, id*);
+static id shim_rpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* err)
+{
+	id e = nil;
+	id r = shim_rpso_orig(self, sel, desc, opt, refl, err ? err : &e);
+	if (!r)
+		shim_mtlerr_say("render", desc, true, err ? *err : e);
+	return r;
+}
+static void (*shim_rpsa_orig)(id, SEL, id, void (^)(id, id));
+// (simshim.c is C: a block does not retain the id it captures. The descriptor is retained here until the handler
+// runs, or an app that released it after the call made the failure line read a freed object)
+static void shim_rpsa(id self, SEL sel, id desc, void (^h)(id, id))
+{
+	if (desc)
+		CFRetain((CFTypeRef) desc);
+	shim_rpsa_orig(self, sel, desc, ^(id st, id err) {
+		if (!st)
+			shim_mtlerr_say("render", desc, true, err);
+		if (desc)
+			CFRelease((CFTypeRef) desc);
+		if (h)
+			h(st, err);
+	});
+}
+static void (*shim_rpsoa_orig)(id, SEL, id, unsigned long, void (^)(id, id, id));
+static void shim_rpsoa(id self, SEL sel, id desc, unsigned long opt, void (^h)(id, id, id))
+{
+	if (desc)
+		CFRetain((CFTypeRef) desc);
+	shim_rpsoa_orig(self, sel, desc, opt, ^(id st, id refl, id err) {
+		if (!st)
+			shim_mtlerr_say("render", desc, true, err);
+		if (desc)
+			CFRelease((CFTypeRef) desc);
+		if (h)
+			h(st, refl, err);
+	});
+}
+static id (*shim_cpso_orig)(id, SEL, id, unsigned long, id*, id*);
+static id shim_cpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* err)
+{
+	id e = nil;
+	id r = shim_cpso_orig(self, sel, desc, opt, refl, err ? err : &e);
+	if (!r)
+		shim_mtlerr_say("compute", desc, false, err ? *err : e);
+	return r;
+}
+static bool shim_mtlerr_on, shim_mtlerr_done;
+static void shim_mtlerr_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	Class d = __atomic_load_n(&shim_mtlerr_done, __ATOMIC_ACQUIRE) ? Nil : objc_getClass("MTLSimDevice");
+	if (!d || __atomic_exchange_n(&shim_mtlerr_done, true, __ATOMIC_ACQ_REL))
+		return;
+	struct { const char* sel; IMP mine; void** orig; } h[] = {
+		{"newRenderPipelineStateWithDescriptor:error:", (IMP) shim_rps, (void**) &shim_rps_orig},
+		{"newRenderPipelineStateWithDescriptor:options:reflection:error:", (IMP) shim_rpso, (void**) &shim_rpso_orig},
+		{"newRenderPipelineStateWithDescriptor:completionHandler:", (IMP) shim_rpsa, (void**) &shim_rpsa_orig},
+		{"newRenderPipelineStateWithDescriptor:options:completionHandler:", (IMP) shim_rpsoa, (void**) &shim_rpsoa_orig},
+		{"newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP) shim_cpso, (void**) &shim_cpso_orig},
+	};
+	for (size_t i = 0; i < sizeof h / sizeof h[0]; i++) {
+		Method m = class_getInstanceMethod(d, sel_registerName(h[i].sel));
+		if (m) {
+			*h[i].orig = (void*) method_getImplementation(m);  // the original first, as for shim_mtllib_init
+			method_setImplementation(m, h[i].mine);
+		}
+	}
+}
+__attribute__((constructor)) static void shim_mtlerr_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_ERRLOG");
+	if (e && strcmp(e, "0") == 0)
+		return;
+	shim_mtlerr_on = true;
+	_dyld_register_func_for_add_image(shim_mtlerr_added);
+}
+
+// dyld calls the add-image callbacks of a dlopen before the image's classes are registered: Metal loads its
+// simulator driver (MTLSimDriver, MTLSimDevice) with dlopen when the first device is made, so a process that loaded
+// nothing after it never got the pipeline hook (and one that dlopens Metal itself, the library hook). After the real
+// dlopen returns its classes are there: the hooks not in yet are tried again.
+// The real one is dlopen_from with the caller's address: dyld resolves @loader_path and the caller's LC_RPATH from
+// the address dlopen was called from, which behind this interposer was libsimshim (a dlopen("@loader_path/x") looked
+// in host/simshim/arm64/compat). Both through SHIM_REAL (#231).
+extern void* dlopen_from(const char* path, int mode, void* addressInCaller) __attribute__((weak_import));
+static void* shim_metal_dlopen(const char* path, int mode)
+{
+	void* caller = __builtin_return_address(0);
+	void* h = &dlopen_from ? SHIM_REAL(dlopen_from)(path, mode, caller) : SHIM_REAL(dlopen)(path, mode);
+	if (h && shim_mtllib_on && !__atomic_load_n(&shim_mtllib_done, __ATOMIC_ACQUIRE))
+		shim_mtllib_added(NULL, 0);
+	if (h && shim_mtlerr_on && !__atomic_load_n(&shim_mtlerr_done, __ATOMIC_ACQUIRE))
+		shim_mtlerr_added(NULL, 0);
+	return h;
+}
+DYLD_INTERPOSE(shim_metal_dlopen, dlopen)
+
 // Platforms 2 debug (X86SIM_XR_INLOG=1): what RealitySimulation's digitizer input sees
 extern int64_t IOHIDEventGetIntegerValue(void*, uint32_t) __attribute__((weak_import));
 extern uint64_t IOHIDEventGetSenderID(void*) __attribute__((weak_import));

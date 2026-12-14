@@ -19,9 +19,13 @@ struct Tool {
 
 const TOOLS: &[Tool] = &[
     Tool { id: "carthage", title: "Carthage", marker: "carthage", needed_for: "apps with a Cartfile need it; built here from source, about 12 MB" },
-    Tool { id: "xcodegen", title: "XcodeGen", marker: "xcodegen", needed_for: "apps with a project.yml need it; built here from source, about 30 MB" },
+    // the default build settings too: without them a project.yml target gets no PRODUCT_NAME (see add_setting_presets)
+    Tool { id: "xcodegen", title: "XcodeGen", marker: XCODEGEN_PRESETS_MARKER, needed_for: "apps with a project.yml need it; built here from source, about 30 MB" },
     Tool { id: "tuist", title: "Tuist", marker: "lib/libProjectDescription.so", needed_for: "apps with a Tuist Project.swift need it (and XcodeGen); about 10 MB" },
 ];
+
+/// XcodeGen's default build settings, next to its binary
+const XCODEGEN_PRESETS_MARKER: &str = "SettingPresets/base.yml";
 
 /// The setup steps this module installs
 pub fn is_tool(id: &str) -> bool {
@@ -32,9 +36,28 @@ pub fn is_tool(id: &str) -> bool {
 pub fn job_steps(id: &str) -> &'static [&'static str] {
     match id {
         "carthage" => &["== carthage: fetch", "== carthage: patch", "== carthage: build"],
-        "xcodegen" => &["== xcodegen: fetch", "== xcodegen: build"],
+        "xcodegen" => &["== xcodegen: fetch", "== xcodegen: build", "== xcodegen: add its default build settings"],
         "tuist" => &["== tuist: fetch", "== tuist: build"],
         _ => &[],
+    }
+}
+
+/// What an install dir (NAME/current, NAME/NAME-<version>) holds
+#[derive(Debug, PartialEq)]
+enum Install {
+    Ready,
+    /// XcodeGen from before its default build settings were copied: its binary without them (setup adds them, no rebuild)
+    NoPresets,
+    Missing,
+}
+
+fn install_state(t: &Tool, d: &Path) -> Install {
+    if d.join(t.marker).exists() {
+        Install::Ready
+    } else if t.id == "xcodegen" && d.join("xcodegen").exists() {
+        Install::NoPresets
+    } else {
+        Install::Missing
     }
 }
 
@@ -42,7 +65,7 @@ pub fn job_steps(id: &str) -> &'static [&'static str] {
 pub fn current(id: &str) -> Option<PathBuf> {
     let t = TOOLS.iter().find(|t| t.id == id)?;
     let d = data_dir(id).join("current");
-    d.join(t.marker).exists().then_some(d)
+    (install_state(t, &d) == Install::Ready).then_some(d)
 }
 
 /// What the installed one says it is
@@ -59,9 +82,19 @@ fn version(id: &str, d: &Path) -> String {
 pub fn pieces() -> Vec<Piece> {
     TOOLS
         .iter()
-        .map(|t| match current(t.id) {
-            Some(d) => Piece::new(t.id, t.title, "ok", version(t.id, &d), ""),
-            None => Piece::new(t.id, t.title, "warn", format!("not installed ({})", t.needed_for), format!("x86sim dev setup {}", t.id)),
+        .map(|t| {
+            let d = data_dir(t.id).join("current");
+            match install_state(t, &d) {
+                Install::Ready => Piece::new(t.id, t.title, "ok", version(t.id, &d), ""),
+                Install::NoPresets => Piece::new(
+                    t.id,
+                    t.title,
+                    "stale",
+                    format!("{} installed without its default build settings (an older install): a project.yml target gets no PRODUCT_NAME", version(t.id, &d)),
+                    format!("x86sim dev setup {}", t.id),
+                ),
+                Install::Missing => Piece::new(t.id, t.title, "warn", format!("not installed ({})", t.needed_for), format!("x86sim dev setup {}", t.id)),
+            }
         })
         .collect()
 }
@@ -97,6 +130,25 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     sh(Command::new("cp").arg("-R").arg(from).arg(to))
 }
 
+/// XcodeGen reads its default build settings (SettingPresets/*.yml: base, Configs/debug, Platforms/iOS, Products/…)
+/// from the first of (SettingsBuilder.swift): the dir a symlinked xcodegen points into, ./SettingPresets in the working
+/// dir, next to its binary, ../share/xcodegen, its sources (by #file), and its SwiftPM resource bundle, which it looks up
+/// only as XcodeGen_XcodeGenKit.bundle, SwiftPM's name on macOS (on Linux SwiftPM writes XcodeGen_XcodeGenKit.resources,
+/// never read). With none of them `xcodegen generate` printed `No "base" settings found`, a target without its own
+/// PRODUCT_NAME built as `.app`, and xcodebuild stopped at "Multiple commands produce
+/// '…/Debug-iphonesimulator/.app'" (exit 65). The folder from the sources goes next to the binary (the build runs
+/// current/xcodegen itself, no symlink), copied whole before it is put in place: its base.yml is the install's marker.
+fn add_setting_presets(src: &Path, to: &Path) -> Result<()> {
+    let presets = src.join("SettingPresets");
+    anyhow::ensure!(presets.join("base.yml").is_file(), "XcodeGen's sources have no SettingPresets/base.yml in {}", src.display());
+    let tmp = to.join(".SettingPresets.tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    copy(&presets, &tmp)?;
+    let _ = std::fs::remove_dir_all(to.join("SettingPresets"));
+    std::fs::rename(&tmp, to.join("SettingPresets"))?;
+    Ok(())
+}
+
 /// `x86sim dev setup carthage|xcodegen|tuist`
 pub fn install(id: &str, say: &mut dyn FnMut(&str)) -> Result<i32> {
     anyhow::ensure!(is_tool(id), "unknown tool {id}");
@@ -105,8 +157,16 @@ pub fn install(id: &str, say: &mut dyn FnMut(&str)) -> Result<i32> {
     let root = data_dir(id);
     let name = format!("{id}-{}", p.version);
     let dest = root.join(&name);
-    let marker = TOOLS.iter().find(|t| t.id == id).unwrap().marker;
-    if !dest.join(marker).exists() {
+    let tool = TOOLS.iter().find(|t| t.id == id).unwrap();
+    if install_state(tool, &dest) == Install::NoPresets {
+        // an install from before its default build settings were copied: add them, without building it again
+        let src = tempdir(&root, ".build")?;
+        let s = src.0.join("XcodeGen");
+        clone(id, &s, say)?;
+        say("== xcodegen: add its default build settings");
+        add_setting_presets(&s, &dest)?;
+    }
+    if install_state(tool, &dest) != Install::Ready {
         which("swift").context("needs the Linux Swift toolchain: x86sim dev setup swift")?;
         std::fs::create_dir_all(&root)?;
         let src = tempdir(&root, ".build")?;
@@ -136,9 +196,9 @@ pub fn install(id: &str, say: &mut dyn FnMut(&str)) -> Result<i32> {
                 let bin = swift_build(&s, &["--product", "xcodegen"], say)?;
                 std::fs::create_dir_all(&out)?;
                 std::fs::copy(bin.join("xcodegen"), out.join("xcodegen"))?;
-                for e in std::fs::read_dir(&bin)?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("XcodeGen_") && e.file_name().to_string_lossy().ends_with(".bundle")) {
-                    copy(&e.path(), &out)?;
-                }
+                // not its resource bundle: SwiftPM names it .resources here, and XcodeGen looks for .bundle only
+                say("== xcodegen: add its default build settings");
+                add_setting_presets(&s, &out)?;
             }
             _ => {
                 // Tuist runs on macOS only, but the library its manifests are written against is plain Swift: just
@@ -187,3 +247,51 @@ let package = Package(
     targets: [.target(name: "ProjectDescription")]
 )
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default build settings come from XcodeGen's sources and go next to its binary, whole or not at all (their
+    /// base.yml is the install's marker); sources without them are refused rather than installed without them
+    #[test]
+    fn xcodegen_gets_its_default_build_settings() {
+        let d = crate::aot::scratch().join(format!("xcodegen-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (src, out) = (d.join("XcodeGen"), d.join("xcodegen-2.49.0"));
+        for (f, text) in [("base.yml", "ALWAYS_SEARCH_USER_PATHS: NO\n"), ("Products/application.yml", "PRODUCT_NAME: $(TARGET_NAME)\n")] {
+            let p = src.join("SettingPresets").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let xcodegen = TOOLS.iter().find(|t| t.id == "xcodegen").unwrap();
+        // an install from before they were copied: its binary, a partial copy and a stray .tmp from a stopped one
+        std::fs::create_dir_all(out.join("SettingPresets/Products")).unwrap();
+        std::fs::create_dir_all(out.join(".SettingPresets.tmp")).unwrap();
+        std::fs::write(out.join("xcodegen"), "").unwrap();
+        assert_eq!(install_state(xcodegen, &out), Install::NoPresets);
+        add_setting_presets(&src, &out).unwrap();
+        assert_eq!(install_state(xcodegen, &out), Install::Ready);
+        assert_eq!(std::fs::read_to_string(out.join("SettingPresets/Products/application.yml")).unwrap(), "PRODUCT_NAME: $(TARGET_NAME)\n");
+        assert!(!out.join(".SettingPresets.tmp").exists());
+        // a copy that stops part way leaves the install without its marker, so setup adds them again
+        let other = d.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("xcodegen"), "").unwrap();
+        let unreadable = src.join("SettingPresets/Products/application.yml");
+        std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+        if std::fs::File::open(&unreadable).is_err() {
+            assert!(add_setting_presets(&src, &other).is_err());
+            assert_eq!(install_state(xcodegen, &other), Install::NoPresets);
+        }
+        std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(src.join("SettingPresets")).unwrap();
+        assert!(add_setting_presets(&src, &other).is_err());
+        // the other tools have no such state
+        let carthage = TOOLS.iter().find(|t| t.id == "carthage").unwrap();
+        std::fs::write(other.join("carthage"), "").unwrap();
+        assert_eq!(install_state(carthage, &other), Install::Ready);
+        assert_eq!(install_state(carthage, &d.join("none")), Install::Missing);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

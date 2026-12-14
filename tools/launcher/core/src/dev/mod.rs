@@ -36,6 +36,7 @@ pub mod convert;
 pub mod coremlc;
 pub mod device;
 pub mod flutter;
+pub mod glob;
 pub mod ib;
 pub mod macos;
 pub mod intentbuilder;

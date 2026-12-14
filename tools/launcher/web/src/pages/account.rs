@@ -242,13 +242,31 @@ fn use_signed_in_toast(data: Poll<Value>) {
     });
 }
 
+/// Check: asks Apple again whether the session still works. Busy from the press until the server answers (the answer is
+/// the new view, `onanswer`) and while the view says a check runs
+#[component]
+fn AccountCheck(checking: bool, onanswer: EventHandler<Value>, #[props(default = "btn outline sm".to_string())] class: String, #[props(default)] onpress: EventHandler<()>) -> Element {
+    let mut req = use_action(|| async move { api::post("/api/hub/account/check", json!({})).await });
+    use_effect(move || match req.value() {
+        Some(Ok(v)) => onanswer.call(v.read().clone()),
+        Some(Err(e)) => toast_err(e),
+        None => {}
+    });
+    rsx! {
+        CheckButton { label: "Check", class, aria_label: "Check the Apple Account", busy: req.pending() || checking,
+            onclick: move |_| {
+                onpress.call(());
+                req.call();
+            }
+        }
+    }
+}
+
 /// Settings › Apple Account: the account and what it can do, the sign-in, sign out
 #[component]
 pub fn AccountSection() -> Element {
     let (data, mut post) = use_account();
     use_signed_in_toast(data);
-    // Check pressed: busy at once (the server's own "checking" comes with the next poll), at least a moment
-    let mut clicked = use_signal(|| false);
     let mut want_form = use_signal(|| false);
     // the form for xtool's sign-in alone (Sign in xtool)
     let mut xtool_form = use_signal(|| false);
@@ -266,13 +284,7 @@ pub fn AccountSection() -> Element {
                     else if a.expired { Badge { tone: "warning", "Expired" } }
                 }
                 Tip { text: "Ask Apple whether the session still works",
-                    CheckButton { label: "Check", class: "btn outline sm", aria_label: "Check the Apple Account", busy: clicked() || a.checking,
-                        onclick: move |_| {
-                            clicked.set(true);
-                            post("check", json!({}));
-                            spawn(async move { gloo_timers::future::TimeoutFuture::new(1500).await; clicked.set(false); });
-                        }
-                    }
+                    AccountCheck { checking: a.checking, onanswer: move |v| data.set(v) }
                 }
             },
             SrOnly { text: announce(&a.run), live: true }
@@ -300,13 +312,15 @@ pub fn XcodeDialog(xcode: u64, onclose: EventHandler<()>, onstart: EventHandler<
     let (data, mut post) = use_account();
     use_signed_in_toast(data);
     let mut keep = use_signal(|| true);
+    // Sign in again pressed while the account is signed in (the form is shown on its own when it is not, or expired)
+    let mut want_form = use_signal(|| false);
     // a fresh answer from Apple: is the session still good for downloads
     use_hook(move || post("check", json!({})));
     let v = data.get().unwrap_or_default();
     let a = acct(&v);
     let ready = a.terms_ok && a.signed_in && a.downloads_ok && !a.running;
-    let needs_sign_in = a.terms_ok && a.known && !a.checking && !a.running && (!a.signed_in || !a.downloads_ok);
-    let p = EventHandler::new(move |(w, b): (&'static str, Value)| post(w, b));
+    let needs_sign_in = a.terms_ok && a.known && !a.checking && !a.running && (!a.signed_in || a.expired || (!a.downloads_ok && want_form()));
+    let p = EventHandler::new(move |(w, b): (&'static str, Value)| { if w == "login" { want_form.set(false); } post(w, b) });
     rsx! {
         // not a form itself: the sign-in inside is one. Download is the primary button once it can start (before
         // that the step's own button is: I agree, Sign in)
@@ -317,11 +331,31 @@ pub fn XcodeDialog(xcode: u64, onclose: EventHandler<()>, onstart: EventHandler<
             },
             div { class: "flex flex-col gap-3",
                 SrOnly { text: announce(&a.run), live: true }
-                if a.terms_ok && (!a.known || (a.checking && !a.running)) { Busy { text: "Checking the Apple Account…" } }
+                if let Some(e) = a.error.clone() { ErrorLine { text: e } }
+                // a check of a signed-in account keeps what it shows (Check is busy): the focused Check stays in place
+                if a.terms_ok && (!a.known || (a.checking && !a.running && !a.signed_in)) { Busy { text: "Checking the Apple Account…" } }
                 else if a.signed_in && a.downloads_ok {
                     Facts {
                         KV { k: "Apple Account", v: a.apple_id.clone() }
                         KV { k: "Downloads", v: "Ready" }
+                    }
+                } else if a.signed_in && !a.running {
+                    Facts {
+                        KV { k: "Apple Account", v: a.apple_id.clone() }
+                        KV { k: "Downloads", v: if a.expired { "Sign in again" } else { "Not ready" } }
+                    }
+                    if !a.expired {
+                        // one action on the error (Apple's answer usually needs the account fixed on Apple's site,
+                        // then a check); signing in again is the account's own action, under it
+                        ErrorLine {
+                            text: if a.downloads.is_empty() { "Downloads are not ready".to_string() } else { a.downloads.clone() },
+                            action: rsx! { AccountCheck { checking: a.checking, class: "btn outline xs", onanswer: move |v| data.set(v), onpress: move |_| want_form.set(false) } }
+                        }
+                        if !want_form() {
+                            div { class: "flex justify-end",
+                                button { class: "btn outline sm", r#type: "button", onclick: move |_| want_form.set(true), "Sign in again" }
+                            }
+                        }
                     }
                 }
                 div { class: "-mx-5 border-y empty:hidden",

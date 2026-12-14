@@ -109,7 +109,7 @@ x86sim pair_set PAIR --together off           # start / stop the pair's devices 
 x86sim tap 200 400                            # also: swipe, pinch, type, key, home, lock, crown
 x86sim --phone work snapshot                  # the screen as text (AGENT-TOOLS.md); --phone on any command
 x86sim screenshot shot.png
-x86sim io recordVideo --secs 10 out.mp4
+x86sim io recordVideo --secs 10 out.mp4       # NVENC if it works, else x264; X86SIM_RECORD_ENCODER=<encoder>
 x86sim record start out.mp4                   # in the background; record stop finishes the file
 x86sim account status                         # the Apple Account sign-in (Xcode downloads, signing)
 ```
@@ -154,6 +154,9 @@ metadata, on a copy (the input is never changed):
   (`LC_BUILD_VERSION`, or an old `LC_VERSION_MIN_*` rewritten as one); a fat file keeps its arm64 slice;
 - each bundle's `Info.plist` names the simulator (`CFBundleSupportedPlatforms`, `DTPlatformName`, `DTSDKName`);
 - the app is re-signed ad hoc, each binary keeping the entitlements its signature had (rcodesign).
+
+Metal libraries are not rewritten: a precompiled metallib keeps its device triple, and libsimshim gives it the
+simulator's when the app loads it, so its pipelines build (`X86SIM_METAL_RETARGET=0` off; WORKAROUNDS.md).
 
 App Store downloads are encrypted with FairPlay (`LC_ENCRYPTION_INFO` cryptid 1) for the device they were bought
 on and are refused with a message saying so; export a development, ad-hoc or enterprise build instead. Binaries

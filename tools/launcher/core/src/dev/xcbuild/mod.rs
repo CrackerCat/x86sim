@@ -220,7 +220,8 @@ impl Build {
             dt_key,
             clang: path::join(&tc, "clang"),
             swiftc: path::join(&tc, "swiftc"),
-            ld: path::join(&bundle, "toolset/bin/ld64.lld"),
+            // x86Sim's wrapper of the bundle's ld64.lld (shims::ld64_xcbuild), the bundle's own when it can't be written
+            ld: super::tools::shim_path("xcbuild", "ld64.lld").map_or_else(|| path::join(&bundle, "toolset/bin/ld64.lld"), |p| p.to_string_lossy().into_owned()),
             bundle,
             platform_dir,
             ctx: vec![("sdk", format!("{}{sdk_version}", a.sdk)), ("arch", "arm64".into()), ("config", a.configuration.clone()), ("variant", "normal".into())],
@@ -554,7 +555,7 @@ const COMMON: &str = "ACTION=build;ARCHS={arch};ARCHS_STANDARD={arch};ARCHS_STAN
     DERIVED_FILES_DIR=$(DERIVED_FILE_DIR);DERIVED_SOURCES_DIR=$(DERIVED_FILE_DIR);OBJECT_FILE_DIR=$(TARGET_TEMP_DIR)/Objects;\
     OBJECT_FILE_DIR_normal=$(OBJECT_FILE_DIR)-normal;MODULE_CACHE_DIR={dd}/ModuleCache.noindex;SHARED_DERIVED_FILE_DIR=$(BUILT_PRODUCTS_DIR)/DerivedSources;\
     DWARF_DSYM_FOLDER_PATH=$(CONFIGURATION_BUILD_DIR);DWARF_DSYM_FILE_NAME=$(FULL_PRODUCT_NAME).dSYM;\
-    SWIFT_OBJC_INTERFACE_HEADER_NAME=$(SWIFT_MODULE_NAME)-Swift.h;OTHER_CPLUSPLUSFLAGS=$(OTHER_CFLAGS);USE_HEADERMAP=YES;HEADERMAP_USES_VFS=$(DEFINES_MODULE);CLANG_CXX_LIBRARY=libc++;\
+    SWIFT_OBJC_INTERFACE_HEADER_NAME=$(SWIFT_MODULE_NAME)-Swift.h;OTHER_CPLUSPLUSFLAGS=$(OTHER_CFLAGS);USE_HEADERMAP=YES;HEADERMAP_USES_VFS=$(DEFINES_MODULE);DEAD_CODE_STRIPPING=YES;CLANG_CXX_LIBRARY=libc++;\
     ENABLE_BITCODE=NO;TARGETED_DEVICE_FAMILY=1;CODE_SIGNING_ALLOWED={signing};CODE_SIGNING_REQUIRED=NO;CODE_SIGN_IDENTITY=;EXPANDED_CODE_SIGN_IDENTITY=;\
     INSTALL_PATH=;SKIP_INSTALL=NO;PODS_PARALLEL_CODE_SIGN=NO;DEBUG_INFORMATION_FORMAT=dwarf;GCC_GENERATE_DEBUGGING_SYMBOLS=YES;XCODE_VERSION_MAJOR=2700;\
     XCODE_VERSION_ACTUAL=2700;XCODE_PRODUCT_BUILD_VERSION=27A0;MAC_OS_X_VERSION_MAJOR=260000;USER={user};HOME={home};\

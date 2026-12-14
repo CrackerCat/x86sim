@@ -8,18 +8,74 @@ use crate::dev::{command, stream, work_dir, Kind};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// The JavaScript package manager the app uses (its lock file)
-pub fn package_manager(d: &Path) -> &'static str {
-    let has = |f: &str| d.join(f).exists();
-    if has("yarn.lock") {
-        "yarn"
-    } else if has("pnpm-lock.yaml") {
-        "pnpm"
-    } else if has("bun.lock") || has("bun.lockb") {
-        "bun"
-    } else {
-        "npm"
+/// The app's lock file: (its directory, the package manager it is of). An app in a workspace (a monorepo) has none of
+/// its own: the workspace's is in its root, and the packages are often all in the root's node_modules too. So the
+/// nearest one in the app's scope: its own, or the root's of a workspace it is a member of. Any other package.json above
+/// is not the app's: a stray ~/package.json with its lock file and node_modules (an `npm install` run in the home
+/// directory), or a repository's root whose workspaces do not list the app (an example/ app next to packages/*), must
+/// not stand in for the app's install
+fn lock(d: &Path) -> Option<(&Path, &'static str)> {
+    scope(d).find_map(|a| {
+        let has = |f: &str| a.join(f).exists();
+        let pm = if has("yarn.lock") {
+            "yarn"
+        } else if has("pnpm-lock.yaml") {
+            "pnpm"
+        } else if has("bun.lock") || has("bun.lockb") {
+            "bun"
+        } else if has("package-lock.json") {
+            "npm"
+        } else {
+            return None;
+        };
+        Some((a, pm))
+    })
+}
+
+/// Where the app's install is decided: its directory, then each directory above it that is the root of a JavaScript
+/// workspace the app is a member of (its path from there matches the root's workspace globs, as npm, yarn, bun and pnpm
+/// decide)
+fn scope(d: &Path) -> impl Iterator<Item = &Path> {
+    d.ancestors().filter(move |a| *a == d || d.strip_prefix(a).is_ok_and(|rel| member(&workspace_globs(a), rel)))
+}
+
+/// A directory's workspace globs: package.json's "workspaces" (npm, yarn and bun: a list, or {"packages": [...]}) and
+/// pnpm-workspace.yaml's "packages"; none when it is no workspace's root
+fn workspace_globs(a: &Path) -> Vec<String> {
+    let j = std::fs::read(a.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).unwrap_or_default();
+    let w = &j["workspaces"];
+    let mut globs: Vec<String> = w.get("packages").unwrap_or(w).as_array().into_iter().flatten().filter_map(|g| g.as_str().map(String::from)).collect();
+    globs.extend(std::fs::read_to_string(a.join("pnpm-workspace.yaml")).map(|y| pnpm_packages(&y)).unwrap_or_default());
+    globs
+}
+
+/// pnpm-workspace.yaml's "packages": a block list (`- 'packages/*'`) or a flow one (`['packages/*']`)
+fn pnpm_packages(yaml: &str) -> Vec<String> {
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+    let mut lines = yaml.lines().map(|l| l.split(" #").next().unwrap_or(l)).skip_while(|l| !l.starts_with("packages:"));
+    let Some(first) = lines.next() else { return vec![] };
+    if let Some(flow) = first["packages:".len()..].trim().strip_prefix('[') {
+        return flow.trim_end_matches(']').split(',').map(unquote).filter(|g| !g.is_empty()).collect();
     }
+    lines
+        .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('#') || l.starts_with([' ', '\t', '-']))
+        .filter_map(|l| l.trim().strip_prefix('-'))
+        .map(unquote)
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+/// Whether REL (a directory's path from a workspace root) is a member by the root's GLOBS: one matches it and none of
+/// the "!" ones does
+fn member(globs: &[String], rel: &Path) -> bool {
+    let rel: Vec<&str> = rel.iter().filter_map(|s| s.to_str()).collect();
+    let hit = |g: &str| crate::dev::glob::path_matches(g, &rel);
+    globs.iter().any(|g| !g.starts_with('!') && hit(g)) && !globs.iter().any(|g| g.strip_prefix('!').is_some_and(hit))
+}
+
+/// The JavaScript package manager the app uses (its lock file, or its workspace's)
+pub fn package_manager(d: &Path) -> &'static str {
+    lock(d).map_or("npm", |l| l.1)
 }
 
 /// The Node a project pins (.nvmrc / .node-version in its directory or above, as nvm and fnm look): (version, file)
@@ -30,9 +86,10 @@ pub fn node_pin(d: &Path) -> Option<(String, PathBuf)> {
     })
 }
 
-/// The package manager a project pins in package.json (`packageManager`, else `devEngines.packageManager`): its name
+/// The package manager a project pins in package.json (`packageManager`, else `devEngines.packageManager`): its name.
+/// The app's own pin, else its workspace root's (as its lock file: scope)
 pub fn pm_pin(d: &Path) -> Option<String> {
-    d.ancestors().find_map(|a| {
+    scope(d).find_map(|a| {
         let j: serde_json::Value = serde_json::from_slice(&std::fs::read(a.join("package.json")).ok()?).ok()?;
         let dev = &j["devEngines"]["packageManager"];
         let name = j["packageManager"].as_str().and_then(|p| p.split('@').next()).or_else(|| dev.get(0).unwrap_or(dev)["name"].as_str())?;
@@ -99,10 +156,12 @@ impl Js {
     }
 }
 
-/// `PM install` when the app has no node_modules
+/// `PM install` when the app has no node_modules: none of its own and none in its workspace's root (where a workspace's
+/// install puts the packages; the app's directory then often has none)
 pub fn node_modules(d: &Path, say: Say) -> Result<Js> {
     let js = Js::of(d)?;
-    if !d.join("node_modules").is_dir() {
+    let root = lock(d).map_or(d, |l| l.0);
+    if !d.join("node_modules").is_dir() && !root.join("node_modules").is_dir() {
         let mut c = js.cmd(&js.pm);
         c.arg("install").current_dir(d);
         titled(c, &format!("{} install", js.pm), say)?;
@@ -110,9 +169,16 @@ pub fn node_modules(d: &Path, say: Say) -> Result<Js> {
     Ok(js)
 }
 
-/// The app's React Native (node_modules/react-native): (major, minor)
+/// FILE of an installed package (react-native/package.json) as Node finds it from D: in the node_modules of D or of the
+/// nearest directory above that has it (an app in a workspace often has its packages in the root's)
+pub fn node_module(d: &Path, file: &str) -> Option<PathBuf> {
+    d.ancestors().filter(|a| a.file_name().is_none_or(|n| n != "node_modules")).map(|a| a.join("node_modules").join(file)).find(|f| f.exists())
+}
+
+/// The app's React Native: (major, minor)
 fn rn_version(d: &Path) -> Option<(u32, u32)> {
-    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("node_modules/react-native/package.json")).ok()?).ok()?;
+    let f = node_module(d, "react-native/package.json")?;
+    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(f).ok()?).ok()?;
     let mut v = j["version"].as_str()?.split('.').map(|n| n.parse().ok());
     Some((v.next()??, v.next()??))
 }
@@ -138,9 +204,9 @@ fn prepare(d: &Path, kind: Kind, say: Say) -> Result<Js> {
         titled(c, "expo prebuild --platform ios", say)?;
     }
     anyhow::ensure!(ios.join("Podfile").exists(), "{}: no ios/Podfile (a React Native app has one; Expo makes one with expo prebuild)", d.display());
-    let lock = std::fs::read(ios.join("Podfile.lock")).ok();
+    let podlock = std::fs::read(ios.join("Podfile.lock")).ok();
     let manifest = std::fs::read(ios.join("Pods/Manifest.lock")).ok();
-    if lock.is_none() || lock != manifest || mtime(&ios.join("Podfile")) > mtime(&ios.join("Pods/Manifest.lock")) || workspace(d).is_none() {
+    if podlock.is_none() || podlock != manifest || mtime(&ios.join("Podfile")) > mtime(&ios.join("Pods/Manifest.lock")) || workspace(d).is_none() {
         let mut c = js.cmd(crate::dev::setup::pods::pod().context("CocoaPods is not installed: x86sim dev setup cocoapods")?);
         c.arg("install").current_dir(&ios);
         // React Native 0.82 dropped the old architecture: use_react_native! sets RCT_NEW_ARCH_ENABLED=1, but pods
@@ -259,7 +325,8 @@ pub fn reload() -> Result<()> {
 mod tests {
     #[test]
     fn pins() {
-        let t = std::env::temp_dir().join(format!("x86sim-jspin-{}", std::process::id()));
+        let t = crate::aot::scratch().join(format!("jspin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
         let app = t.join("repo/app");
         std::fs::create_dir_all(&app).unwrap();
         // the nearest pin wins; nvm's leading v goes
@@ -282,6 +349,92 @@ mod tests {
         std::fs::create_dir_all(app.join("node_modules/react-native")).unwrap();
         std::fs::write(app.join("node_modules/react-native/package.json"), r#"{"version": "0.83.9"}"#).unwrap();
         assert_eq!(super::rn_version(&app), Some((0, 83)));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn workspace() {
+        let t = crate::aot::scratch().join(format!("jsws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (root, app) = (t.join("repo"), t.join("repo/packages/app"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"workspaces": ["packages/*"]}"#).unwrap();
+        std::fs::write(app.join("package.json"), "{}").unwrap();
+        // the workspace's lock file, in its root
+        std::fs::write(root.join("bun.lock"), "").unwrap();
+        assert_eq!(super::lock(&app), Some((root.as_path(), "bun")));
+        assert_eq!(super::package_manager(&app), "bun");
+        // the app's own, nearer, wins
+        std::fs::write(app.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(super::lock(&app), Some((app.as_path(), "npm")));
+        std::fs::write(app.join("yarn.lock"), "").unwrap();
+        assert_eq!(super::package_manager(&app), "yarn");
+        std::fs::remove_file(app.join("package-lock.json")).unwrap();
+        std::fs::remove_file(app.join("yarn.lock")).unwrap();
+        // React Native in the root's node_modules
+        assert_eq!(super::rn_version(&app), None);
+        std::fs::create_dir_all(root.join("node_modules/react-native")).unwrap();
+        std::fs::write(root.join("node_modules/react-native/package.json"), r#"{"version": "0.88.2"}"#).unwrap();
+        assert_eq!(super::rn_version(&app), Some((0, 88)));
+        // a lock file above in a package that is no workspace root (a stray ~/package.json) is not the app's
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        assert_eq!(super::lock(&app), None);
+        assert_eq!(super::package_manager(&app), "npm");
+        // pnpm's workspace root
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages: ['packages/*']\n").unwrap();
+        assert_eq!(super::lock(&app), Some((root.as_path(), "bun")));
+        std::fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
+        // a lock file in a directory above that is no package is not the app's
+        std::fs::remove_file(root.join("package.json")).unwrap();
+        assert_ne!(super::package_manager(&app), "bun");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// An app is in a workspace only when the root's globs list it: an example/ app beside packages/* has its own
+    /// install, lock file and pin
+    #[test]
+    fn workspace_members() {
+        let t = crate::aot::scratch().join(format!("jsmember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (root, member, example) = (t.join("repo"), t.join("repo/packages/app"), t.join("repo/example"));
+        for d in [&member, &example] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("package.json"), "{}").unwrap();
+        }
+        std::fs::write(root.join("bun.lock"), "").unwrap();
+        for ws in [r#"{"workspaces": ["packages/*"], "packageManager": "pnpm@9.1.0"}"#, r#"{"workspaces": {"packages": ["./packages/*"], "nohoist": ["**"]}, "packageManager": "pnpm@9.1.0"}"#] {
+            std::fs::write(root.join("package.json"), ws).unwrap();
+            assert_eq!(super::lock(&member), Some((root.as_path(), "bun")), "{ws}");
+            assert_eq!(super::lock(&example), None, "{ws}");
+            assert_eq!(super::pm_pin(&member).as_deref(), Some("pnpm"));
+            assert_eq!(super::pm_pin(&example), None);
+        }
+        // the app's own pin wins over its root's
+        std::fs::write(member.join("package.json"), r#"{"packageManager": "yarn@4.5.0"}"#).unwrap();
+        assert_eq!(super::pm_pin(&member).as_deref(), Some("yarn"));
+        // pnpm's, block or flow, with its other settings and comments; "!" globs leave a directory out
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        for yaml in ["catalog:\n  react: ^19\npackages:\n  # the apps\n  - 'packages/*'\n  - \"!**/test/**\"\nonlyBuiltDependencies: []\n", "packages: [packages/*, '!**/test/**']\n"] {
+            std::fs::write(root.join("pnpm-workspace.yaml"), yaml).unwrap();
+            assert_eq!(super::workspace_globs(&root), ["packages/*", "!**/test/**"], "{yaml}");
+            assert_eq!(super::lock(&member), Some((root.as_path(), "bun")));
+            assert_eq!(super::lock(&example), None);
+        }
+        assert!(!super::member(&super::workspace_globs(&root), std::path::Path::new("packages/test")));
+        // ** reaches any depth, * one part
+        let globs = ["apps/**".to_string(), "libs/*-ui".into()];
+        for (rel, is) in [("apps/a/b", true), ("apps", true), ("libs/web-ui", true), ("libs/web-ui/x", false), ("libs/web", false), ("example", false)] {
+            assert_eq!(super::member(&globs, std::path::Path::new(rel)), is, "{rel}");
+        }
+        // Node's lookup: the nearest node_modules with the package, never node_modules/node_modules
+        assert_eq!(super::node_module(&example, "hermes-compiler/package.json"), None);
+        std::fs::create_dir_all(root.join("node_modules/hermes-compiler")).unwrap();
+        std::fs::write(root.join("node_modules/hermes-compiler/package.json"), "{}").unwrap();
+        assert_eq!(super::node_module(&member, "hermes-compiler/package.json"), Some(root.join("node_modules/hermes-compiler/package.json")));
+        std::fs::create_dir_all(member.join("node_modules/hermes-compiler")).unwrap();
+        std::fs::write(member.join("node_modules/hermes-compiler/package.json"), "{}").unwrap();
+        assert_eq!(super::node_module(&member, "hermes-compiler/package.json"), Some(member.join("node_modules/hermes-compiler/package.json")));
+        assert_eq!(super::node_module(&root.join("node_modules/x"), "y"), None);
         std::fs::remove_dir_all(&t).unwrap();
     }
 }

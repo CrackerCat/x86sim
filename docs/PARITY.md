@@ -36,7 +36,7 @@ entitlement-gated services) is not counted as an x86Sim gap.
 | Feature | x86Sim | Rating | Verified |
 |---|---|---|---|
 | Install a simulator `.app` | `x86sim install`, MCP `app_install`, drop on the hub's Devices page | same | regression apps, sdkcov |
-| Install a device build (`.ipa`, `.xcarchive`, device `.app`) | converted on install: Mach-O platform retagged, `Info.plist` platform keys, ad-hoc re-sign keeping entitlements | better (simctl installs simulator builds only) | `tests/apps/build-ipa.sh` fixture (embedded fat framework, entitlements) |
+| Install a device build (`.ipa`, `.xcarchive`, device `.app`) | converted on install: Mach-O platform retagged, `Info.plist` platform keys, ad-hoc re-sign keeping entitlements; Metal libraries keep their device triple and get the simulator's when loaded (libsimshim) | better (simctl installs simulator builds only) | `tests/apps/build-ipa.sh` fixture (embedded fat framework, entitlements) |
 | App Store downloads | refused: FairPlay-encrypted | same (neither runs them) | refused in code (`LC_ENCRYPTION_INFO` cryptid 1) |
 | Launch with arguments, environment, `--console`, `--terminate-running-process` | `x86sim launch` (`SIMCTL_CHILD_*` too) | same | regression apps |
 | Wait for a debugger (`-w`) | the app waits; `x86sim debug --launch` launches it stopped before dyld and attaches | same | `tests/lldb/run.sh` |
@@ -94,7 +94,7 @@ performance metrics); repetitions, retries, time limits, test plan configuration
 | Siri | the Siri button and feature toggle exist | unverified | |
 | Apple Intelligence (FoundationModels) | through a Mac with Apple Intelligence (`X86SIM_FM_RELAY`) | same requirement as Apple's simulator; without a Mac: "not ready" | sdkcov with the relay (iPad = Apple) |
 | Pairing a watch with an iPhone | `x86sim pair WATCH PHONE` (MCP `sim_pair`): both booted, IDS between them (host/pairsimhost), NanoRegistry pairs them, WatchConnectivity works; the iPhone's Watch app shows the watch, draws every Face Gallery preview (Metal faces too) and changes its faces (set as current, edits, Face Gallery's Add) | same answers as Apple's 27.2 pair (messages, application context; userInfo transfers finish and are never delivered on both; a face chosen on the phone shows on the watch in seconds, one chosen on the watch never reaches the phone on both); a pair change applies when the device restarts: the hub and MCP restart booted devices for it (Apple's applies at once, without a reboot) | tests/apps/x86wcpair (`run.sh WATCH PHONE` / `--mac`, `faces.sh WATCH PHONE`, `gallery.sh WATCH PHONE`) |
-| GPU (Metal) | translated to Vulkan (`mtlvk`) on NVIDIA, AMD (RADV) and Intel (ANV); a GPU per device (`x86sim gpu`, MCP `sim_gpu`: auto, one GPU, or `cpu` = lavapipe); software fallback | close: coverage is what metal2vulkan translates ([METAL.md](METAL.md)); some Metal features abort on Apple's simulator too | sdkcov graphics checks |
+| GPU (Metal) | translated to Vulkan (`mtlvk`) on NVIDIA, AMD (RADV) and Intel (ANV); a GPU per device (`x86sim gpu`, MCP `sim_gpu`: auto, one GPU, or `cpu` = lavapipe); software fallback | close: coverage is what metal2vulkan translates ([METAL.md](METAL.md)); some Metal features abort on Apple's simulator too; fragment functions may read colour attachments (framebuffer fetch), which Apple's simulator compiler refuses, and those reads are not ordered within one draw (METAL.md, Next and known gaps) | sdkcov graphics checks |
 | iCloud sync | none (`x86sim icloud_sync` answers as Apple's simulator without an iCloud account) | gap | |
 
 ## simctl commands
@@ -114,7 +114,7 @@ The `appinfo` to `darwinup` rows: checked against Xcode 27.2's `xcrun simctl` (i
 | `openurl`, `addmedia`, `push`, `privacy`, `location`, `spawn` | same names | same |
 | `ui`, `status_bar`, `pbcopy`, `pbpaste`, `pbsync` | same names | same |
 | `keychain` | `reset` only | close |
-| `io screenshot`, `io recordVideo` | same (`--codec h264\|hevc`); also `record start\|stop`, MCP `sim_record_video` | same; no `io enumerate` |
+| `io screenshot`, `io recordVideo` | same (`--codec h264\|hevc`); also `record start\|stop`, MCP `sim_record_video`. Recording encodes with ffmpeg: NVENC when a one-frame test encode works, else libx264 / libx265 (`X86SIM_RECORD_ENCODER=<ffmpeg encoder>` picks one) | close: no `io enumerate`; the default codec is h264 (Apple: hevc), and an existing file is overwritten without `--force` |
 | `spawn ... log stream` | `x86sim spawn log stream ...` (the runtime's `log`, live from the phone's diagnosticd; `spawn` takes a path in the runtime or a name in its PATH, as simctl); also `x86sim log stream --app\|--process` | same |
 | `runtime list / add / delete` | `x86sim runtime list\|fetch\|delete` (downloads from Apple's catalogue) | same |
 | `appinfo` | same name and arguments, MCP `sim_appinfo` | same: Apple's keys, values and Foundation's formatting (CFBundleName from the bundle's InfoPlist strings, IsDeveloperApp / IsRemovable for installed apps, SBAppTags, file URLs); paths are this computer's. Off device: 405, exit 149 |

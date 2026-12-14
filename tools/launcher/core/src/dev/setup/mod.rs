@@ -73,6 +73,10 @@ fn swift_flavor() -> (&'static str, &'static str) {
         if ver.starts_with("22.") {
             return ("ubuntu2204", "ubuntu22.04");
         }
+        // (the 24.04 build links libxml2.so.2, which Ubuntu 26.04 no longer has: swift-build did not start there)
+        if ver.starts_with("26.") {
+            return ("ubuntu2604", "ubuntu26.04");
+        }
         return ("ubuntu2404", "ubuntu24.04");
     }
     // Fedora, RHEL and everything else (Arch: with the narrow-curses aliases, curses.rs)
@@ -115,10 +119,11 @@ pub fn install_swift(say: &mut dyn FnMut(&str)) -> Result<()> {
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(dest.strip_prefix(&base).unwrap_or(&dest), &link)?;
     say("== swift: check");
-    // a toolchain built for RHEL / Ubuntu needs the narrow curses sonames (Arch has only the wide ones)
+    // a toolchain built for RHEL / Ubuntu needs the narrow curses sonames (Arch has only the wide ones), and libxml2.so.2,
+    // which only swift-build of the three loads (a host with narrow curses and libxml2 2.14+ has only libxml2.so.16)
     let runs =
         |bin: &str| Command::new(dest.join("usr/bin").join(bin)).arg("--version").envs(env()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    if !runs("swift-frontend") || !runs("swift") {
+    if !runs("swift-frontend") || !runs("swift") || !runs("swift-build") {
         say("the toolchain misses libraries this system names differently: adding aliases");
         curses::compat(&dest, say)?;
         anyhow::ensure!(runs("swift"), "swift still does not start (see the unresolved libraries above)");

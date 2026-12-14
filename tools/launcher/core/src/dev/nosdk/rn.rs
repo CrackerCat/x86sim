@@ -114,10 +114,13 @@ fn tail3(args: &[&str], dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// rn-js APP OUT: Metro's bundle, Hermes bytecode (HERMESC, else the app's hermes-compiler package), codegen
+/// rn-js APP OUT: Metro's bundle, Hermes bytecode (HERMESC, else the app's hermes-compiler package), codegen. The
+/// packages are found as Node finds them (the app's node_modules or one above it: a workspace's root)
 pub fn js(app: &Path, out: &Path) -> Result<i32> {
     std::fs::create_dir_all(out)?;
     let out = std::fs::canonicalize(out)?;
+    let abs = std::fs::canonicalize(app)?;
+    let package = |file: &str| crate::dev::build::pods::node_module(&abs, file).unwrap_or_else(|| abs.join("node_modules").join(file));
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
     println!("== metro bundle");
     let (bundle, assets) = (s(out.join("main.jsbundle")), s(out.join("assets")));
@@ -125,10 +128,11 @@ pub fn js(app: &Path, out: &Path) -> Result<i32> {
     args.extend([bundle.as_str(), "--assets-dest", &assets]);
     tail3(&args, app)?;
     println!("== hermes bytecode");
-    let hermesc = std::env::var_os("HERMESC").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| app.join("node_modules/hermes-compiler/hermesc/linux64-bin/hermesc"));
+    let hermesc = std::env::var_os("HERMESC").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| package("hermes-compiler/hermesc/linux64-bin/hermesc"));
     run_cmd(Command::new(&hermesc).args(["-O", "-emit-binary", "-out"]).arg(out.join("main.hbc")).arg(out.join("main.jsbundle")))?;
     println!("== codegen");
-    tail3(&["node", "node_modules/react-native/scripts/generate-codegen-artifacts.js", "-p", ".", "-o", &s(out.join("codegen")), "--platform", "ios"], app)?;
+    let codegen = s(package("react-native/scripts/generate-codegen-artifacts.js"));
+    tail3(&["node", &codegen, "-p", ".", "-o", &s(out.join("codegen")), "--platform", "ios"], app)?;
     println!("done");
     Ok(0)
 }
