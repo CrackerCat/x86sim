@@ -14,9 +14,20 @@ pub struct Sourced {
 
 /// config.sh sourced with `env` (None: this process's environment) plus `pre`
 pub fn source(env: Option<&HashMap<String, String>>, pre: &[(String, String)]) -> anyhow::Result<Sourced> {
+    read_config(env, pre, true)
+}
+
+fn read_config(env: Option<&HashMap<String, String>>, pre: &[(String, String)], all: bool) -> anyhow::Result<Sourced> {
     let root = crate::aot::repo_root();
     let mut c = Command::new("sh");
-    c.args(["-c", r#". "$1" >/dev/null 2>&1; env -0; printf '\001'; set -a; . "$1" >/dev/null 2>&1; env -0"#, "sh"]).arg(root.join("cli/lib/config.sh")).stdin(Stdio::null());
+    // Only a boot needs non-exported shell variables. Ordinary calls never
+    // read the second copy, which sources config.sh and runs env all over again.
+    let script = if all {
+        r#". "$1" >/dev/null 2>&1; env -0; printf '\001'; set -a; . "$1" >/dev/null 2>&1; env -0"#
+    } else {
+        r#". "$1" >/dev/null 2>&1; env -0; printf '\001'"#
+    };
+    c.args(["-c", script, "sh"]).arg(root.join("cli/lib/config.sh")).stdin(Stdio::null());
     if let Some(e) = env {
         c.env_clear().envs(e);
     }
@@ -32,7 +43,7 @@ pub fn source(env: Option<&HashMap<String, String>>, pre: &[(String, String)]) -
 /// What config.sh exports from `env` (None: this process's environment). Read each time: a long-lived process (the
 /// hub) sees a changed limits.env.
 pub fn load_with(env: Option<&HashMap<String, String>>) -> HashMap<String, String> {
-    source(env, &[]).map(|s| s.env).unwrap_or_else(|_| env.cloned().unwrap_or_else(|| std::env::vars().collect()))
+    read_config(env, &[], false).map(|s| s.env).unwrap_or_else(|_| env.cloned().unwrap_or_else(|| std::env::vars().collect()))
 }
 
 pub fn load() -> HashMap<String, String> {
@@ -58,5 +69,32 @@ pub fn apply() {
         if std::env::var(k).ok().as_ref() != Some(v) {
             std::env::set_var(k, v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_config_runs_once_and_boot_still_sees_plain_assignments() {
+        let dir = std::env::temp_dir().join(format!("x86sim-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("settings");
+        std::fs::write(&cfg, "echo read >> \"$HOME/count\"\nexport EXPORTED=value\nPLAIN=boot\n").unwrap();
+        let input = HashMap::from([
+            ("HOME".into(), dir.display().to_string()),
+            ("X86SIM_CONFIG".into(), cfg.display().to_string()),
+            ("X86SIM_LIMITS_CONFIG".into(), dir.join("none").display().to_string()),
+        ]);
+        let env = load_with(Some(&input));
+        let count = std::fs::read_to_string(dir.join("count")).unwrap();
+        let full = source(Some(&input), &[]).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(count, "read\n");
+        assert_eq!(env, full.env);
+        assert_eq!(env["EXPORTED"], "value");
+        assert!(!env.contains_key("PLAIN"));
+        assert_eq!(full.all["PLAIN"], "boot");
     }
 }
