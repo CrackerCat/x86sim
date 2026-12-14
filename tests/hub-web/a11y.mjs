@@ -336,6 +336,14 @@ for (const [th, w, h] of [["light", 1280, 860], ["dark", 1280, 860], ["light", 3
   for (const [p, path, title] of PAGES) {
     await go(path, p === "devices" ? "document.body.innerText.includes('f-iphone')" : undefined);
     await checkState(`${th}-${w}-${p}`, { title, reflow: w < 500, narrow: w < 1024, tab: !(w < 500 && th === "light" && p !== "devices") });
+    if (p === "devices") {
+      await ev("document.querySelector('main').scrollTop = 0; [...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'Table')?.click()");
+      await waitFor("!!document.querySelector('table[data-device-table]')");
+      await sleep(200);
+      await checkState(`${th}-${w}-devices-table`, { title, reflow: w < 500, narrow: w < 1024, tab: !(w < 500 && th === "light") });
+      await ev("document.querySelector('main').scrollTop = 0; [...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'List')?.click()");
+      await waitFor("!document.querySelector('table[data-device-table]')");
+    }
   }
   for (const dev of ["f-iphone", "f-pairphone", "f-watch46"]) {
     await go(`/?nodesync#/phone/device-a64-${dev}`, `document.body.innerText.includes('${dev}')`);
@@ -348,6 +356,14 @@ await vp(320, 640);
 for (const [p, path, title] of [...PAGES, ["phone", "/?nodesync#/phone/device-a64-f-iphone", "f-iphone"]]) {
   await go(path);
   await checkState(`light-320-${p}`, { title, reflow: true, tab: false, narrow: true });
+  if (p === "devices") {
+    await ev("[...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'Table')?.click()");
+    await waitFor("!!document.querySelector('table[data-device-table]')");
+    await sleep(200);
+    await checkState("light-320-devices-table", { title, reflow: true, tab: false, narrow: true });
+    await ev("[...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'List')?.click()");
+    await waitFor("!document.querySelector('table[data-device-table]')");
+  }
 }
 // the stand-in translator above can't use the images x86sim aot names: the page says so and offers no run
 await vp(1280, 860);

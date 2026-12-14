@@ -9,7 +9,8 @@ use crate::ui::*;
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 
-fn look(m: &Value) -> (&'static str, &'static str) {
+/// A member's state as its badge says it (the table view's pool members too)
+pub fn look(m: &Value) -> (&'static str, &'static str) {
     let phase = m["phase"].as_str().unwrap_or("");
     if m["hung"] == true {
         ("Hung", "error")
@@ -35,7 +36,21 @@ pub fn use_pools() -> crate::poll::Poll<Vec<Value>> {
 
 /// Every device in a pool (its members and their watches)
 pub fn pooled(list: &[Value]) -> std::collections::HashSet<String> {
-    list.iter().flat_map(|s| s["members"].as_array().cloned().unwrap_or_default()).flat_map(|m| [m["id"].as_str().map(String::from), m["watch"]["id"].as_str().map(String::from)]).flatten().collect()
+    members(list).into_keys().collect()
+}
+
+/// Every device in a pool with its pool's name and its member entry (a watch: its phone's)
+pub fn members(list: &[Value]) -> std::collections::HashMap<String, (String, Value)> {
+    let mut out = std::collections::HashMap::new();
+    for s in list {
+        let pool = s["pool"].as_str().unwrap_or("").to_string();
+        for m in s["members"].as_array().into_iter().flatten() {
+            for id in [m["id"].as_str(), m["watch"]["id"].as_str()].into_iter().flatten() {
+                out.insert(id.to_string(), (pool.clone(), m.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// The pool groups. `visible`: the devices that pass the page's search and type filter (a member passes when it or

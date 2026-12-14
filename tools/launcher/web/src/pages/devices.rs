@@ -1,9 +1,9 @@
-//! Devices: search, device type (with counts) and sort over every device, then the groups: each pool (pools.rs),
-//! Standalone (running, in no pool) and Offline (off, in no pool), one row per device with its state, values and
-//! actions (Start / Stop, Open, "Get <version>" for a version not on this computer, and the owner's menu: restart, own
-//! window, rename, clone, erase, remove). An .app / .ipa / .xcarchive dropped on a running device's row installs it.
-//! A link viewer (no pools) sees Running and Offline. Rows are list items whose controls name their device ("Start
-//! f-iphone"), so assistive technology and agents can tell them apart.
+//! Devices: search, running-only filter, device type (with counts), sort and list / table view over every device.
+//! List view groups devices by pool (pools.rs), Standalone (running, in no pool) and Offline (off, in no pool);
+//! table view shows every matching device in a compact table with state, model, OS, memory, CPU, uptime and actions.
+//! An .app / .ipa / .xcarchive dropped on a running device's row installs it. A link viewer (no pools) sees Running
+//! and Offline in list view. Controls name their device ("Start f-iphone"), so assistive technology and agents can
+//! tell them apart.
 use crate::api::{self, Phone};
 use crate::fmt;
 use crate::pages::dialogs;
@@ -15,6 +15,7 @@ use serde_json::json;
 
 const KINDS: [(&str, &str); 6] = [("all", "All"), ("iphone", "iPhone"), ("ipad", "iPad"), ("tv", "TV"), ("watch", "Watch"), ("vision", "Vision")];
 const SORTS: [(&str, &str); 7] = [("name", "Name"), ("kind", "Device type"), ("newest", "Newest first"), ("oldest", "Oldest first"), ("memory", "Memory"), ("cpu", "CPU"), ("uptime", "Recently started")];
+const VIEWS: [(&str, &str); 2] = [("list", "List"), ("table", "Table")];
 
 fn kind_rank(k: &str) -> usize {
     ["iphone", "ipad", "tv", "watch", "vision"].iter().position(|x| *x == k).unwrap_or(9)
@@ -42,11 +43,13 @@ struct Pref {
     q: String,
     kind: String,
     sort: String,
+    running: bool,
+    view: String,
 }
 
 impl Default for Pref {
     fn default() -> Pref {
-        Pref { q: String::new(), kind: "all".into(), sort: "name".into() }
+        Pref { q: String::new(), kind: "all".into(), sort: "name".into(), running: false, view: "list".into() }
     }
 }
 
@@ -103,14 +106,17 @@ pub fn Devices() -> Element {
     let phones = h.phones.read().clone();
     let loaded = (h.loaded)();
     let pr = pref();
-    // search first: the type counts are of what it leaves, across every group
+    // search first, then optional running-only filter: the type counts are of what they leave, across every group
     let q = pr.q.trim().to_lowercase();
-    let found: Vec<Phone> = phones.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.model.to_lowercase().contains(&q)).cloned().collect();
+    let searched: Vec<Phone> = phones.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.model.to_lowercase().contains(&q)).cloned().collect();
+    let n_running = searched.iter().filter(|p| p.state != "off").count();
+    let found: Vec<Phone> = if pr.running { searched.iter().filter(|p| p.state != "off").cloned().collect() } else { searched };
     let count = |k: &str| if k == "all" { found.len() } else { found.iter().filter(|p| p.kind() == k).count() };
     let kind = if pr.kind != "all" && count(&pr.kind) == 0 { "all".to_string() } else { pr.kind.clone() };
     let mut shown: Vec<Phone> = found.iter().filter(|p| kind == "all" || p.kind() == kind).cloned().collect();
     shown.sort_by(sorter(&pr.sort));
-    let filtering = !q.is_empty() || kind != "all";
+    let view = if pr.view == "table" { "table" } else { "list" };
+    let filtering = !q.is_empty() || kind != "all" || pr.running;
     let visible: std::collections::HashSet<String> = shown.iter().map(|p| p.id.clone()).collect();
     let order: Vec<String> = shown.iter().map(|p| p.id.clone()).collect();
     let pool_rows = pool_list.iter().filter(|s| s["members"].as_array().into_iter().flatten().any(|m| [m["id"].as_str(), m["watch"]["id"].as_str()].into_iter().flatten().any(|id| visible.contains(id)))).count();
@@ -121,7 +127,7 @@ pub fn Devices() -> Element {
     let sub = if phones.is_empty() { String::new() } else { format!("{} devices · {} running{}", phones.len(), running.len(), if running.is_empty() { String::new() } else { format!(" · {}", fmt::mem(running.iter().map(|p| p.memory_mb.unwrap_or(0.0)).sum())) }) };
     let kinds: Vec<(String, String, String)> = KINDS.iter().filter(|(k, _)| *k == "all" || count(k) > 0).map(|(k, t)| (k.to_string(), format!("{t} {}", count(k)), String::new())).collect();
     let kind_items: Vec<PickItem> = KINDS.iter().filter(|(k, _)| *k == "all" || count(k) > 0).map(|(k, t)| PickItem::new(*k, format!("{t} ({})", count(k)))).collect();
-    let nothing = !phones.is_empty() && on.is_empty() && off.is_empty() && shown_pools == 0;
+    let nothing = !phones.is_empty() && if view == "table" { shown.is_empty() } else { on.is_empty() && off.is_empty() && shown_pools == 0 };
     // versions some devices need and this computer hasn't got: one line each, with its download
     let mut missing: Vec<(String, String, usize)> = vec![];
     for p in phones.iter().filter(|p| !p.installed && p.fetch.is_none() && !p.build.is_empty()) {
@@ -130,7 +136,7 @@ pub fn Devices() -> Element {
             None => missing.push((p.build.clone(), format!("{} ({})", p.os, p.build), 1)),
         }
     }
-    let n_shown = on.len() + off.len() + pool_rows;
+    let n_shown = shown.len();
     rsx! {
         Page { wide: true,
             PageHeader { title: "Devices", sub,
@@ -157,15 +163,30 @@ pub fn Devices() -> Element {
             }
             if !phones.is_empty() || !pool_list.is_empty() {
                 div { class: "mb-5 flex flex-wrap items-center gap-2", role: "search", "aria-label": "Devices",
-                    div { class: "relative w-full sm:w-64",
+                    div { class: "relative w-full sm:w-44",
                         Icon { name: "search", class: "pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-600 dark:text-zinc-400" }
-                        input { class: "input ps-8", r#type: "search", placeholder: "Search name or model…", "aria-label": "Search devices", autocomplete: "off", spellcheck: "false", value: "{pr.q}", oninput: move |e| set(&|p| p.q = e.value()) }
+                        input { class: "input ps-8", r#type: "search", placeholder: "Search devices…", "aria-label": "Search devices", autocomplete: "off", spellcheck: "false", value: "{pr.q}", oninput: move |e| set(&|p| p.q = e.value()) }
+                    }
+                    Tip { text: "Show only running devices",
+                        button {
+                            class: if pr.running { "btn" } else { "btn outline" },
+                            r#type: "button",
+                            "aria-pressed": "{pr.running}",
+                            "data-filter-running": "1",
+                            onclick: move |_| set(&|p| p.running = !p.running),
+                            Dot { state: "running" }
+                            "Running"
+                            span { class: "font-normal tabular-nums", "aria-hidden": "true", "{n_running}" }
+                            span { class: "sr-only", ", {n_running}" }
+                        }
                     }
                     // the device type: a segmented choice, a drop-down on a phone's width
                     div { class: "hidden sm:block", Seg { items: kinds, value: kind.clone(), label: "Device type", onchange: move |k: String| set(&|p| p.kind = k.clone()) } }
-                    div { class: "min-w-0 flex-1 sm:hidden", Pick { items: kind_items, value: kind.clone(), label: "Device type", class: "w-full min-w-0", onchange: move |k: String| set(&|p| p.kind = k.clone()) } }
-                    div { class: "hidden grow sm:block" }
-                    div { class: "min-w-0 flex-1 sm:flex-none", Pick { items: SORTS.iter().map(|(v, l)| PickItem::new(*v, format!("Sort: {l}"))).collect(), value: pr.sort.clone(), label: "Sort", class: "w-full min-w-0 sm:w-auto", onchange: move |s: String| set(&|p| p.sort = s.clone()) } }
+                    div { class: "min-w-28 flex-1 sm:hidden", Pick { items: kind_items, value: kind.clone(), label: "Device type", class: "w-full min-w-0", onchange: move |k: String| set(&|p| p.kind = k.clone()) } }
+                    div { class: "flex w-full items-center gap-2 sm:ms-auto sm:w-auto",
+                        div { class: "min-w-32 flex-1 sm:flex-none", Pick { items: SORTS.iter().map(|(v, l)| PickItem::new(*v, format!("Sort: {l}"))).collect(), value: pr.sort.clone(), label: "Sort", class: "w-full min-w-0 sm:w-auto", onchange: move |s: String| set(&|p| p.sort = s.clone()) } }
+                        Seg { items: seg_items(&VIEWS), value: view.to_string(), label: "View", onchange: move |v: String| set(&|p| p.view = v.clone()) }
+                    }
                     if filtering { SrOnly { text: format!("{n_shown} {}", if n_shown == 1 { "device" } else { "devices" }), live: true } }
                 }
             }
@@ -186,18 +207,121 @@ pub fn Devices() -> Element {
             }
             div { "data-groups": "1",
                 if h.control() { crate::pages::limits::Waiting {} }
-                if owner {
-                    crate::pages::pools::PoolGroups { list: pool_list.clone(), visible: visible.clone(), filtering, order: order.clone(), acted: move |_| pools.reload() }
-                }
-                if !on.is_empty() {
-                    Group { title: if owner { "Standalone" } else { "Running" }, count: on.len(),
-                        for p in on { DeviceRow { key: "{p.id}", p: p.clone() } }
+                if view == "table" {
+                    if !shown.is_empty() {
+                        DeviceTable { phones: shown, pools: pool_list.clone() }
+                    }
+                } else {
+                    if owner {
+                        crate::pages::pools::PoolGroups { list: pool_list.clone(), visible: visible.clone(), filtering, order: order.clone(), acted: move |_| pools.reload() }
+                    }
+                    if !on.is_empty() {
+                        Group { title: if owner { "Standalone" } else { "Running" }, count: on.len(),
+                            for p in on { DeviceRow { key: "{p.id}", p: p.clone() } }
+                        }
+                    }
+                    if !off.is_empty() {
+                        Group { title: "Offline", count: off.len(),
+                            for p in off { DeviceRow { key: "{p.id}", p: p.clone() } }
+                        }
                     }
                 }
-                if !off.is_empty() {
-                    Group { title: "Offline", count: off.len(),
-                        for p in off { DeviceRow { key: "{p.id}", p: p.clone() } }
+            }
+        }
+    }
+}
+
+/// Compact table view of every matching device: dense fleet overview with state, model, OS, memory, CPU, uptime and actions
+#[component]
+fn DeviceTable(phones: Vec<Phone>, pools: Vec<serde_json::Value>) -> Element {
+    let member = crate::pages::pools::members(&pools);
+    rsx! {
+        div { class: "card mb-6 overflow-x-auto",
+            table { class: "w-full table-fixed border-collapse text-left text-sm sm:table-auto", "data-device-table": "1",
+                caption { class: "sr-only", "Devices" }
+                thead { class: "border-b bg-zinc-50/80 text-xs font-medium text-zinc-600 dark:bg-zinc-950/40 dark:text-zinc-400",
+                    tr {
+                        th { scope: "col", class: "px-4 py-2 font-medium", "Device" }
+                        th { scope: "col", class: "hidden px-3 py-2 font-medium sm:table-cell", "State" }
+                        th { scope: "col", class: "hidden px-3 py-2 font-medium md:table-cell", "Model" }
+                        th { scope: "col", class: "hidden px-3 py-2 font-medium xl:table-cell", "OS" }
+                        th { scope: "col", class: "hidden px-3 py-2 text-right font-medium md:table-cell", "Memory" }
+                        th { scope: "col", class: "hidden px-3 py-2 text-right font-medium lg:table-cell", "CPU" }
+                        th { scope: "col", class: "hidden px-3 py-2 text-right font-medium xl:table-cell", "Uptime" }
+                        th { scope: "col", class: "w-40 ps-2 pe-4 py-2 text-right font-medium sm:w-auto sm:px-4", "Actions" }
                     }
+                }
+                tbody { class: "divide-y",
+                    for p in phones {
+                        DeviceTableRow { key: "{p.id}", member: member.get(&p.id).cloned(), p }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A device's row; a pool's member keeps to Open (the pool's own controls are in the list view, as for its row there)
+#[component]
+fn DeviceTableRow(p: Phone, member: Option<(String, serde_json::Value)>) -> Element {
+    let h = hub();
+    let owner = h.owner();
+    let mut over = use_signal(|| false);
+    let running = p.state == "running";
+    let mem = p.memory_mb.unwrap_or(0.0);
+    let ring = if over() { "ring-2 ring-inset ring-blue-600 dark:ring-blue-500" } else { "" };
+    let pd = p.clone();
+    let gpu_tip = p.gpu.as_ref().map(|g| format!("GPU {}", g.name)).unwrap_or_default();
+    let shown_state = p.shown_state();
+    let state = fmt::state_label(&shown_state);
+    let mem_txt = if mem > 0.0 { fmt::mem(mem) } else { "–".into() };
+    let cpu_txt = if running { format!("{}%", p.cpu_pct.unwrap_or(0.0).round()) } else { "–".into() };
+    let up_txt = fmt::up(p.uptime_ms.map(|ms| ms as f64 / 1000.0));
+    rsx! {
+        tr { class: "hover:bg-zinc-50 dark:hover:bg-zinc-800/40 {ring}", "data-device": "{p.id}",
+            ondragover: move |e| if owner { e.prevent_default(); over.set(true) },
+            ondragleave: move |_| over.set(false),
+            ondrop: move |e| if owner { e.prevent_default(); over.set(false); drop_install(pd.clone(), e) },
+            td { class: "px-4 py-2",
+                div { class: "flex items-center gap-2",
+                    Dot { state: shown_state.clone(), class: "sm:hidden" }
+                    div { class: "min-w-0 flex-1",
+                        div { class: "flex flex-wrap items-center gap-x-2 gap-y-1",
+                            Tip { text: format!("{} · {} · {}", p.name, p.model, p.os), class: "max-w-full truncate",
+                                Link { to: Route::phone(&p.id), class: "font-medium hover:underline", "{p.name}" }
+                            }
+                            if let Some((pool, m)) = &member {
+                                Badge { tone: "secondary", tip: format!("Pool {pool}"), "{pool}" }
+                                {
+                                    let (l, tone) = crate::pages::pools::look(m);
+                                    let tip = match m["holder"].as_str() {
+                                        Some(h) => format!("By {h}{}", m["expires_in_ms"].as_i64().map(|ms| ms / 1000).map(|s| format!(" · {}:{:02} left", s / 60, s.max(0) % 60)).unwrap_or_default()),
+                                        None => m["note"].as_str().unwrap_or("").to_string(),
+                                    };
+                                    rsx! { if l != "Off" && l != "Ready" { Badge { tone, tip, "{l}" } } }
+                                }
+                            }
+                            Badges { p: p.clone() }
+                        }
+                        div { class: "truncate text-xs text-zinc-600 md:hidden dark:text-zinc-400", span { class: "sm:hidden", "{state} · " } "{p.model}" }
+                    }
+                }
+            }
+            td { class: "hidden whitespace-nowrap px-3 py-2 sm:table-cell",
+                DeviceState { state: shown_state }
+            }
+            td { class: "hidden max-w-44 truncate px-3 py-2 text-xs text-zinc-600 md:table-cell dark:text-zinc-400", "{p.model}" }
+            td { class: "hidden whitespace-nowrap px-3 py-2 text-xs text-zinc-600 xl:table-cell dark:text-zinc-400", "{p.os}" }
+            td { class: "hidden whitespace-nowrap px-3 py-2 text-right text-xs tabular-nums text-zinc-600 md:table-cell dark:text-zinc-400",
+                if !gpu_tip.is_empty() { Tip { text: gpu_tip, "{mem_txt}" } } else { "{mem_txt}" }
+            }
+            td { class: "hidden whitespace-nowrap px-3 py-2 text-right text-xs tabular-nums text-zinc-600 lg:table-cell dark:text-zinc-400", "{cpu_txt}" }
+            td { class: "hidden whitespace-nowrap px-3 py-2 text-right text-xs tabular-nums text-zinc-600 xl:table-cell dark:text-zinc-400", "{up_txt}" }
+            td { class: "whitespace-nowrap ps-2 pe-4 py-1.5 text-right sm:px-4",
+                if member.is_none() {
+                    Actions { p: p.clone(), fixed_w: false }
+                } else if p.live() {
+                    Tip { text: "Open its screen", Link { to: Route::phone(&p.id), class: "btn outline xs", "aria-label": "Open {p.name}", "Open" } }
                 }
             }
         }
@@ -279,7 +403,7 @@ fn Badges(p: Phone) -> Element {
 }
 
 #[component]
-fn Actions(p: Phone) -> Element {
+fn Actions(p: Phone, #[props(default = true)] fixed_w: bool) -> Element {
     let h = hub();
     let control = h.control();
     let owner = h.owner();
@@ -291,8 +415,9 @@ fn Actions(p: Phone) -> Element {
     let id = p.id.clone();
     let id2 = p.id.clone();
     let stop_first = if off { "" } else { "Stop it first" };
+    let wrap_cls = if fixed_w { "flex w-36 shrink-0 items-center justify-end gap-1" } else { "flex shrink-0 items-center justify-end gap-1" };
     rsx! {
-        div { class: "flex w-36 shrink-0 items-center justify-end gap-1", onclick: move |e| e.stop_propagation(),
+        div { class: "{wrap_cls}", onclick: move |e| e.stop_propagation(),
             if p.live() {
                 Tip { text: "Open its screen", Link { to: Route::phone(&p.id), class: "btn outline xs", "aria-label": "Open {name}", "Open" } }
             }

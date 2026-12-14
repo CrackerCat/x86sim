@@ -29,7 +29,7 @@ has = the same feature, partial = some of it, missing = not there. "core" names 
 | Feature | Before | After |
 |---|---|---|
 | Cards with live screens, state, memory, CPU, GPU | has | rows instead (user decision): state, model and OS, memory, CPU, GPU, badges; no screen pictures |
-| Grid / list, search, device-type filter, sort | has | search, type (counts across every group) and sort over every group; no grid / list (user decision) |
+| Grid / list, search, device-type filter, sort | has | search, running only, type (counts across every group) and sort over every group; list (the groups) or table (one table of every device); no grid of screens (user decision) |
 | Start / Stop / Open | has | has |
 | Add device: model, version, name; download a missing version from the dialog | missing | has |
 | Live previews off / card size (hub settings) | missing | dropped with the cards |

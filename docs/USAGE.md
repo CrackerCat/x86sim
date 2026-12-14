@@ -19,7 +19,9 @@ Its pages:
   (running, in no pool) and Offline (off, in no pool). A row has the device's state, model and OS, memory, CPU and GPU
   while it runs, Open, Start or Stop, and a ⋯ menu to restart, pause or resume, park or keep, open it in a window of
   its own, rename, clone, erase or remove it. Drop an .app, .ipa or .xcarchive on a running device's row to install
-  it. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
+  it. **Running** keeps to the devices that are on; **Table** shows every device as one table instead of the groups
+  (state, model, memory, CPU, OS and uptime as the width allows; a pool's member keeps to Open there, its pool's
+  controls are in the list). Both are remembered in this browser. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
   (copied or saved).
   Its Simulate section sets appearance, text size, Increase Contrast, fidelity and the hardware keyboard, and erases
   or clones the device. Location sets the simulated location (as `x86sim location`): a place (latitude, longitude, or a
