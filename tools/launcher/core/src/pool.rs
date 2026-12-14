@@ -173,7 +173,7 @@ fn holder_alive(l: &Lease) -> bool {
     }
 }
 
-/// The pool's state under its lock: `f` reads and changes it; it is saved when `f` returns Ok.
+/// The pool's state under its lock: `f` reads and changes it; it is saved when `f` returns Ok and changed it.
 pub fn with_state<T>(pool: &str, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
     let lock = lock_pool(pool)?;
     let path = dir().join(format!("{pool}.json"));
@@ -1203,6 +1203,8 @@ pub fn take(pool: &str, o: &TakeOpts) -> Result<Taken> {
                     if let Some(id) = st.members.values().find(parked).map(|m| m.id.clone()) {
                         let by = st.members[&id].lease.as_ref().map(|l| l.holder.clone()).unwrap_or_default();
                         end_lease(st, &id, &format!("parked by {by}: given to {}", who.holder), None);
+                        // its reset is this taker's to wait for
+                        resetting.extend(st.members[&id].worker.zip(st.members[&id].worker_start));
                         handed = true;
                         return Ok(None);
                     }
@@ -1426,24 +1428,24 @@ pub fn renew(pool: &str, phone: &str, ttl_s: u64) -> Result<u64> {
     })
 }
 
-/// The reset worker (`x86sim pool _reset`): runs detached, then the member is free again (reap sees the worker gone).
+/// The reset worker (`x86sim pool _reset`): runs detached, then frees the member itself (reap does it for a worker that
+/// was killed).
 /// A member with a paired watch: the watch is reset the same way. A reset that fails says why in the member's note;
 /// one that left the phone (or its watch) no device (a re-clone that failed) marks it broken: never handed out, and
 /// `pool prune` / `pool up` deal with it.
 pub fn reset_worker(pool: &str, id: &str, mode: &str, apps_at_take: &[String], watch_apps_at_take: &[String]) -> Result<()> {
     let r = reset_member(pool, id, mode, apps_at_take, watch_apps_at_take);
     let me = std::process::id();
-    if r.is_ok() {
+    match &r {
         // Publish completion under the same lock as the handoff. A waiter
         // need not wait for a later status poll to reap a successful worker.
-        with_state(pool, |st| {
+        Ok(()) => with_state(pool, |st| {
             if let Some(m) = st.members.get_mut(id) {
                 finish_reset(m, me);
             }
             Ok(())
-        })?;
-    } else if let Err(e) = &r {
-        with_state(pool, |st| {
+        })?,
+        Err(e) => with_state(pool, |st| {
             let Some(m) = st.members.get_mut(id).filter(|m| m.state == "resetting" && m.worker == Some(me)) else { return Ok(()) };
             let gone = std::iter::once(id).chain(m.watch.as_deref()).any(|d| !var_dir(d).join("sim.env").is_file());
             m.note = format!("{}; reset {mode} failed: {e:#}", m.note);
@@ -1455,7 +1457,7 @@ pub fn reset_worker(pool: &str, id: &str, mode: &str, apps_at_take: &[String], w
                 m.note += "; no device left (x86sim pool prune drops it, pool up N makes it again)";
             }
             Ok(())
-        })?;
+        })?,
     }
     r
 }
@@ -2138,7 +2140,8 @@ mod tests {
         assert!(!ready(None));
     }
 
-    /// a member whose re-clone failed, or whose folder is gone or half made, is no device: pool prune's
+    /// a reset worker's late completion frees only the member it still resets (not a new lease, not another worker's
+    /// reset); one that left no device marks it broken
     #[test]
     fn stale_reset_completion_never_frees_a_later_lease_or_a_new_worker() {
         let mut m = Member { id: "device-a64-gone-fixture".into(), state: "leased".into(), ..Default::default() };
@@ -2155,6 +2158,7 @@ mod tests {
         assert_eq!(m.worker_start, None);
     }
 
+    /// a member whose re-clone failed, or whose folder is gone or half made, is no device: pool prune's
     #[test]
     fn lost_members() {
         let m = |id: &str, state: &str| Member { id: id.into(), state: state.into(), ..Default::default() };
