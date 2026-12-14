@@ -122,6 +122,11 @@ What a pipeline costs the GPU: `MTLVK_DRAW_STATS=1` counts draws by pipeline nam
 Optional: `X86SIM_VKMTL_LOG=1` (metalhostd trace), `X86SIM_VKMTL_DUMP=1` (metalhostd saves every metallib it
 receives to `var/metal/captured/`), `X86SIM_METAL_PROFILE=<n>` (hostFeatureProfile, default 10001 =
 Mac2 + Common3, no tile shaders), `MTLVK_LOG=1` (mtlvk trace).
+In the guest (libsimshim): every render or compute pipeline `MTLSimDevice` refuses is logged with its functions and the
+compiler's message (the first 30 per process, on the app's stderr: `x86sim launch --console`, `x86sim logs`;
+`X86SIM_METAL_ERRLOG=0` off); `X86SIM_METAL_RETARGET=0|log` and `X86SIM_METAL_FBFETCH=0` switch the device-build
+workarounds (WORKAROUNDS.md). These three are read at boot (the environment or x86sim.env) and reach every process of
+the phone through sim.env, MTLCompilerService included.
 Slow or hung GPU work (issue #37: amdgpu `ring gfx_0.0.0 timeout`, thread `m2v-submit`): mtlvk.log names the Vulkan
 driver and version at start, logs every command buffer still not complete `MTLVK_HANG_SECS` s after its commit
 (default 1, `0` = off) with what it carries (passes and target sizes, draws, dispatches, blits, its pipelines'

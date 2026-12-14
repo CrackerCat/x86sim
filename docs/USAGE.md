@@ -155,6 +155,9 @@ metadata, on a copy (the input is never changed):
 - each bundle's `Info.plist` names the simulator (`CFBundleSupportedPlatforms`, `DTPlatformName`, `DTSDKName`);
 - the app is re-signed ad hoc, each binary keeping the entitlements its signature had (rcodesign).
 
+Metal libraries are not rewritten: a precompiled metallib keeps its device triple, and libsimshim gives it the
+simulator's when the app loads it, so its pipelines build (`X86SIM_METAL_RETARGET=0` off; WORKAROUNDS.md).
+
 App Store downloads are encrypted with FairPlay (`LC_ENCRYPTION_INFO` cryptid 1) for the device they were bought
 on and are refused with a message saying so; export a development, ad-hoc or enterprise build instead. Binaries
 without an arm64 slice (armv7, arm64e only, x86_64) are refused too. `x86sim devapp inspect X.ipa` shows what a

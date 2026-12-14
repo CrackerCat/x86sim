@@ -603,7 +603,7 @@ __attribute__((constructor)) static void shim_ev_init(void)
 	if (getenv("X86SIM_XR_EVLOG")) _dyld_register_func_for_add_image(ev_added);
 }
 
-// x86Sim: Metal libraries built for a device. x86Sim runs App Store builds, which are built for the device: their
+// x86Sim: Metal libraries built for a device. x86Sim runs device builds (.ipa, .xcarchive, a device .app): their
 // precompiled metallibs (Rive's in Duolingo, Unity's, an app's default.metallib) hold AIR with a device triple
 // (air64-apple-ios<version>). The simulator runtime's compiler takes only a "-simulator" triple:
 // MTLCompilerObject::readModuleFromBinaryRequest (MTLCompiler.framework) fails every function of such a library with
@@ -707,7 +707,9 @@ static void shim_mtllib_added(const struct mach_header* mh, intptr_t slide)
 		return;
 	if (__atomic_exchange_n(&shim_mtllib_done, true, __ATOMIC_ACQ_REL))
 		return;
-	shim_mtllib_init_orig = (void*) method_setImplementation(m, (IMP) shim_mtllib_init);
+	// the original first: once the hook is visible another thread may call it
+	shim_mtllib_init_orig = (void*) method_getImplementation(m);
+	method_setImplementation(m, (IMP) shim_mtllib_init);
 }
 __attribute__((constructor)) static void shim_mtllib_setup(void)
 {
@@ -766,6 +768,7 @@ static void shim_mtlc_added(const struct mach_header* mh, intptr_t slide)
 	// The runtime's code is translated ahead of time, and the translator finds an AOT block to drop only by its first
 	// instruction: invalidate from up to 4 KB before the patch, so the block holding it (it starts after the last
 	// branch before it) is dropped too, not only blocks that start at the patched instruction.
+	// (x86sim/dynarmic#7 makes the translator drop every block overlapping the range: then this goes back to 4 bytes)
 	size_t back = (size_t) ((uintptr_t) hit - (uintptr_t) text);
 	if (back > 4096)
 		back = 4096;
@@ -879,8 +882,10 @@ static void shim_mtlerr_added(const struct mach_header* mh, intptr_t slide)
 	};
 	for (size_t i = 0; i < sizeof h / sizeof h[0]; i++) {
 		Method m = class_getInstanceMethod(d, sel_registerName(h[i].sel));
-		if (m)
-			*h[i].orig = (void*) method_setImplementation(m, h[i].mine);
+		if (m) {
+			*h[i].orig = (void*) method_getImplementation(m);  // the original first, as for shim_mtllib_init
+			method_setImplementation(m, h[i].mine);
+		}
 	}
 }
 __attribute__((constructor)) static void shim_mtlerr_setup(void)
@@ -896,19 +901,21 @@ __attribute__((constructor)) static void shim_mtlerr_setup(void)
 // simulator driver (MTLSimDriver, MTLSimDevice) with dlopen when the first device is made, so a process that loaded
 // nothing after it never got the pipeline hook (and one that dlopens Metal itself, the library hook). After the real
 // dlopen returns its classes are there: the hooks not in yet are tried again.
-#define SHIM_DYLD_INTERPOSE(_replacement, _replacee) \
-	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
-	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
+// The real one is dlopen_from with the caller's address: dyld resolves @loader_path and the caller's LC_RPATH from
+// the address dlopen was called from, which behind this interposer was libsimshim (a dlopen("@loader_path/x") looked
+// in host/simshim/arm64/compat). Both through SHIM_REAL (#231).
+extern void* dlopen_from(const char* path, int mode, void* addressInCaller) __attribute__((weak_import));
 static void* shim_metal_dlopen(const char* path, int mode)
 {
-	void* h = dlopen(path, mode);
+	void* caller = __builtin_return_address(0);
+	void* h = &dlopen_from ? SHIM_REAL(dlopen_from)(path, mode, caller) : SHIM_REAL(dlopen)(path, mode);
 	if (h && shim_mtllib_on && !__atomic_load_n(&shim_mtllib_done, __ATOMIC_ACQUIRE))
 		shim_mtllib_added(NULL, 0);
 	if (h && shim_mtlerr_on && !__atomic_load_n(&shim_mtlerr_done, __ATOMIC_ACQUIRE))
 		shim_mtlerr_added(NULL, 0);
 	return h;
 }
-SHIM_DYLD_INTERPOSE(shim_metal_dlopen, dlopen)
+DYLD_INTERPOSE(shim_metal_dlopen, dlopen)
 
 // Platforms 2 debug (X86SIM_XR_INLOG=1): what RealitySimulation's digitizer input sees
 extern int64_t IOHIDEventGetIntegerValue(void*, uint32_t) __attribute__((weak_import));

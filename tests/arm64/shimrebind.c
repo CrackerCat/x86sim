@@ -29,10 +29,12 @@ struct hook { const char *name; void *replacement; void **original; int calls; }
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
 static int (*orig_close)(int);
-static struct hook hooks[3];
+static void *(*orig_dlopen)(const char *, int);
+static struct hook hooks[4];
 static int hook_getaddrinfo(const char *h, const char *s, const struct addrinfo *hi, struct addrinfo **r) { hooks[0].calls++; return orig_getaddrinfo(h, s, hi, r); }
 static int hook_connect(int fd, const struct sockaddr *a, socklen_t l) { hooks[1].calls++; return orig_connect(fd, a, l); }
 static int hook_close(int fd) { hooks[2].calls++; return orig_close(fd); }
+static void *hook_dlopen(const char *p, int m) { hooks[3].calls++; return orig_dlopen(p, m); }
 
 // every symbol pointer section of one image: entries named like a hook get the hook (the value it replaced becomes the
 // original, so the last image's wins)
@@ -66,7 +68,7 @@ static int rebind_image(const struct mach_header_64 *mh, intptr_t slide) {
                 const uint32_t si = indirect[sec->reserved1 + k];
                 if (si & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
                 const char *name = strs + syms[si].n_un.n_strx;
-                for (int h = 0; h < 3; h++) {
+                for (int h = 0; h < (int) (sizeof hooks / sizeof hooks[0]); h++) {
                     if (strcmp(name, hooks[h].name) || ptrs[k] == hooks[h].replacement) continue;
                     *hooks[h].original = ptrs[k];
                     const uintptr_t page = (uintptr_t)&ptrs[k] & ~(uintptr_t)(getpagesize() - 1);
@@ -95,6 +97,7 @@ int main(int argc, char **argv) {
     hooks[0] = (struct hook){"_getaddrinfo", (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo, 0};
     hooks[1] = (struct hook){"_connect", (void *)hook_connect, (void **)&orig_connect, 0};
     hooks[2] = (struct hook){"_close", (void *)hook_close, (void **)&orig_close, 0};
+    hooks[3] = (struct hook){"_dlopen", (void *)hook_dlopen, (void **)&orig_dlopen, 0};
     int rebound = 0, shim_rebound = 0;
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const int n = rebind_image((const struct mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
@@ -117,9 +120,16 @@ int main(int argc, char **argv) {
     const int c = connect(fd, (const struct sockaddr *)&sa, sizeof sa);
     const int ce = errno;
     const int cl = close(fd);
-    printf("shimrebind: getaddrinfo %d (hook %d), connect %d errno %d (hook %d), close %d (hook %d)\n", g, hooks[0].calls, c, c ? ce : 0,
-           hooks[1].calls, cl, hooks[2].calls);
-    const int ok = !g && cl == 0 && (c == 0 || ce == ECONNREFUSED) && hooks[0].calls >= 1 && hooks[1].calls >= 1 && hooks[2].calls >= 1;
+    // libsimshim's dlopen interposer (the Metal hooks): through the hook once, and @loader_path still this executable's
+    // directory (dyld takes it from the caller's address, which the interposer passes on with dlopen_from)
+    char self[1024];
+    const char *base = strrchr(argv[0], '/');
+    snprintf(self, sizeof self, "@loader_path/%s", base ? base + 1 : argv[0]);
+    const int dl = dlopen(self, RTLD_NOLOAD) != NULL;
+    printf("shimrebind: getaddrinfo %d (hook %d), connect %d errno %d (hook %d), close %d (hook %d), dlopen %s %s (hook %d)\n", g, hooks[0].calls, c,
+           c ? ce : 0, hooks[1].calls, cl, hooks[2].calls, self, dl ? "ok" : dlerror(), hooks[3].calls);
+    const int ok = !g && cl == 0 && (c == 0 || ce == ECONNREFUSED) && dl && hooks[0].calls >= 1 && hooks[1].calls >= 1 && hooks[2].calls >= 1 &&
+                   hooks[3].calls >= 1;
     printf("shimrebind: %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }
