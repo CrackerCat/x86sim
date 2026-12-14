@@ -183,7 +183,7 @@ pub fn Devices() -> Element {
                     // the device type: a segmented choice, a drop-down on a phone's width
                     div { class: "hidden sm:block", Seg { items: kinds, value: kind.clone(), label: "Device type", onchange: move |k: String| set(&|p| p.kind = k.clone()) } }
                     div { class: "min-w-28 flex-1 sm:hidden", Pick { items: kind_items, value: kind.clone(), label: "Device type", class: "w-full min-w-0", onchange: move |k: String| set(&|p| p.kind = k.clone()) } }
-                    div { class: "flex min-w-0 flex-1 items-center gap-2 sm:ms-auto sm:flex-none",
+                    div { class: "flex w-full items-center gap-2 sm:ms-auto sm:w-auto",
                         div { class: "min-w-32 flex-1 sm:flex-none", Pick { items: SORTS.iter().map(|(v, l)| PickItem::new(*v, format!("Sort: {l}"))).collect(), value: pr.sort.clone(), label: "Sort", class: "w-full min-w-0 sm:w-auto", onchange: move |s: String| set(&|p| p.sort = s.clone()) } }
                         Seg { items: seg_items(&VIEWS), value: view.to_string(), label: "View", onchange: move |v: String| set(&|p| p.view = v.clone()) }
                     }
