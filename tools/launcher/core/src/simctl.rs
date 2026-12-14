@@ -608,6 +608,8 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     let sigpipe = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let mut stdin = ff.stdin.take();
     let (mut frame, mut seq, mut n) = (f.bgra, f.seq, 0u64);
+    // ffmpeg closed its input (it gave up: an encoder that fails), as opposed to stop() before the first frame
+    let mut refused = false;
     let period = Duration::from_secs_f64(1.0 / o.fps.max(1) as f64);
     let t0 = Instant::now();
     let mut next = t0;
@@ -619,6 +621,7 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
             }
         }
         if stdin.as_mut().is_none_or(|i| i.write_all(&frame).is_err()) {
+            refused = true;
             break;
         }
         n += 1;
@@ -636,8 +639,14 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     let status = ff.wait().context("x86sim io recordVideo: ffmpeg")?;
     // a failed encode leaves an empty file: say so instead of "wrote" (#371)
     let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-    anyhow::ensure!(status.success() && size > 0, "x86sim io recordVideo: ffmpeg ({enc}) wrote nothing to {} ({status}); X86SIM_RECORD_ENCODER=libx264 picks the encoder", out.display());
-    say(&format!("x86sim: wrote {} ({n} frames, {:.1} s, {enc})", out.display(), n as f64 / o.fps.max(1) as f64));
+    anyhow::ensure!(n > 0 || refused, "x86sim io recordVideo: stopped before the first frame: nothing written to {}", out.display());
+    anyhow::ensure!(
+        status.success() && size > 0,
+        "x86sim io recordVideo: ffmpeg ({enc}) wrote nothing to {} ({status}); X86SIM_RECORD_ENCODER={sw} takes the software encoder",
+        out.display()
+    );
+    // record::stop reads the length from the last "(<n> frames, <s> s)" of this line (wrote_secs)
+    say(&format!("x86sim: wrote {} with {enc} ({n} frames, {:.1} s)", out.display(), n as f64 / o.fps.max(1) as f64));
     Ok(n)
 }
 

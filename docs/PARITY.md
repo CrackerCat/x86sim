@@ -114,7 +114,7 @@ The `appinfo` to `darwinup` rows: checked against Xcode 27.2's `xcrun simctl` (i
 | `openurl`, `addmedia`, `push`, `privacy`, `location`, `spawn` | same names | same |
 | `ui`, `status_bar`, `pbcopy`, `pbpaste`, `pbsync` | same names | same |
 | `keychain` | `reset` only | close |
-| `io screenshot`, `io recordVideo` | same (`--codec h264\|hevc`); also `record start\|stop`, MCP `sim_record_video` | same; no `io enumerate` |
+| `io screenshot`, `io recordVideo` | same (`--codec h264\|hevc`); also `record start\|stop`, MCP `sim_record_video`. Recording encodes with ffmpeg: NVENC when a one-frame test encode works, else libx264 / libx265 (`X86SIM_RECORD_ENCODER=<ffmpeg encoder>` picks one) | close: no `io enumerate`; the default codec is h264 (Apple: hevc), and an existing file is overwritten without `--force` |
 | `spawn ... log stream` | `x86sim spawn log stream ...` (the runtime's `log`, live from the phone's diagnosticd; `spawn` takes a path in the runtime or a name in its PATH, as simctl); also `x86sim log stream --app\|--process` | same |
 | `runtime list / add / delete` | `x86sim runtime list\|fetch\|delete` (downloads from Apple's catalogue) | same |
 | `appinfo` | same name and arguments, MCP `sim_appinfo` | same: Apple's keys, values and Foundation's formatting (CFBundleName from the bundle's InfoPlist strings, IsDeveloperApp / IsRemovable for installed apps, SBAppTags, file URLs); paths are this computer's. Off device: 405, exit 149 |
