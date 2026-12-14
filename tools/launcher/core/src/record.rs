@@ -140,6 +140,14 @@ pub fn status(inst: &Instance) -> Result<Recording> {
     })
 }
 
+/// The length the recorder reported: "x86sim: wrote <path> with <encoder> (<n> frames, <s> s)" (and the earlier forms
+/// "... (<n> frames, <s> s)" and "... (<n> frames, <s> s, <encoder>)"): the seconds of the last parenthesis
+fn wrote_secs(line: &str) -> Option<f64> {
+    let l = line.strip_prefix("x86sim: wrote ")?;
+    let inner = &l[l.rfind('(')? + 1..];
+    inner.trim_end_matches(')').split(", ").find_map(|f| f.strip_suffix(" s")?.parse::<f64>().ok())
+}
+
 /// Stops the recording (SIGTERM to the recorder it started: ffmpeg finishes the file) and answers the file: path,
 /// length, size
 pub fn stop(inst: &Instance) -> Result<Recording> {
@@ -156,14 +164,21 @@ pub fn stop(inst: &Instance) -> Result<Recording> {
     }
     let _ = std::fs::remove_file(state_file(inst));
     let log = std::fs::read_to_string(&r.log).unwrap_or_default();
-    // "x86sim: wrote <path> (<n> frames, <s> s)"
-    let secs = log
-        .lines()
-        .filter_map(|l| l.strip_prefix("x86sim: wrote "))
-        .filter_map(|l| l.rsplit_once(", "))
-        .filter_map(|(_, t)| t.trim_end_matches(')').trim_end_matches(" s").parse::<f64>().ok())
-        .next_back();
+    let secs = log.lines().filter_map(wrote_secs).next_back();
     let v = file_info(inst, &r.path);
     anyhow::ensure!(v.bytes.unwrap_or(0) > 0, "no video written: {}", log.trim());
     Ok(Recording { stopped: true, duration_ms: ms(secs.unwrap_or((now() - r.started).min(r.max_secs))), ..v })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stop_reads_the_length_the_recorder_wrote() {
+        assert_eq!(super::wrote_secs("x86sim: wrote /x/out.mp4 with libx264 (117 frames, 1.9 s)"), Some(1.9));
+        // a path with parentheses, and the earlier forms (before and with #384)
+        assert_eq!(super::wrote_secs("x86sim: wrote /x/a (2).mp4 with h264_nvenc (60 frames, 1.0 s)"), Some(1.0));
+        assert_eq!(super::wrote_secs("x86sim: wrote out.mp4 (117 frames, 1.9 s)"), Some(1.9));
+        assert_eq!(super::wrote_secs("x86sim: wrote out.mp4 (117 frames, 1.9 s, libx264)"), Some(1.9));
+        assert_eq!(super::wrote_secs("x86sim: recording out.mp4 (Ctrl-C to stop)"), None);
+    }
 }
