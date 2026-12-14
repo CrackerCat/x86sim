@@ -255,9 +255,7 @@ fn device_plist(d: &Instance, st: State) -> Vec<u8> {
 /// simctl runtime match list -v's text: each device SDK of the Darwin SDK bundle and the runtime its builds run on
 /// here (the newest installed one of its platform)
 fn runtime_match_list() -> String {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-    let bundle = [&config, &home].iter().flat_map(|b| ["swiftpm/swift-sdks/darwin.artifactbundle", ".swiftpm/swift-sdks/darwin.artifactbundle"].map(|s| b.join(s))).find(|p| p.is_dir());
+    let bundle = Some(crate::dev::darwin_bundle()).filter(|p| p.is_dir());
     let (mut known, mut evals) = (String::new(), vec![]);
     for (canon, pdir, plat, pid) in [
         ("appletvos", "AppleTVOS", "tvos", "com.apple.platform.appletvos"),

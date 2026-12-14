@@ -127,6 +127,12 @@ pub fn sdk_bundle() -> PathBuf {
     swiftpm_dir().join("swift-sdks/darwin.artifactbundle")
 }
 
+/// The Darwin SDK bundle a build and its tools use: the one it was handed ($SWEETPAD_DARWIN_SDK, $DARWIN_SDK_BUNDLE;
+/// the xcodebuild stand-in sets both for Swift Build), else the registered one (sdk_bundle())
+pub fn darwin_bundle() -> PathBuf {
+    ["SWEETPAD_DARWIN_SDK", "DARWIN_SDK_BUNDLE"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty())).map(PathBuf::from).unwrap_or_else(sdk_bundle)
+}
+
 /// The environment the toolchain runs with: x86Sim's own Swift (if installed) and ~/.local/bin (xtool, rcodesign,
 /// ipsw) first on PATH, XDG_CONFIG_HOME matching sdk_bundle()
 pub fn env() -> Vec<(String, String)> {

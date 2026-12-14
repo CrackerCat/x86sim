@@ -12,16 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-/// The Darwin SDK bundle: $SWEETPAD_DARWIN_SDK / $DARWIN_SDK_BUNDLE, else SwiftPM's (x86sim dev setup sdk)
+/// The Darwin SDK bundle (dev::darwin_bundle(): $SWEETPAD_DARWIN_SDK / $DARWIN_SDK_BUNDLE, else SwiftPM's)
 pub fn sdk_bundle() -> Result<PathBuf> {
-    if let Some(b) = ["SWEETPAD_DARWIN_SDK", "DARWIN_SDK_BUNDLE"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
-        return Ok(b.into());
-    }
-    let b = crate::dev::sdk_bundle();
+    let b = crate::dev::darwin_bundle();
     if b.is_dir() {
         return Ok(b);
     }
-    die("no Darwin SDK bundle (x86sim dev setup sdk registers it in SwiftPM's swift-sdks)", 65)
+    die(&format!("no Darwin SDK bundle at {} (x86sim dev setup sdk registers it in SwiftPM's swift-sdks)", b.display()), 65)
 }
 
 pub fn sweetpad() -> Result<PathBuf> {

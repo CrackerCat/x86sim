@@ -243,12 +243,10 @@ pub fn explicit_targets(app: Option<&str>, bundles: &[String], runner: Option<&s
 
 /// Xcode's <name>.platform (holding Developer/Library/Frameworks/XCTest.framework)
 pub fn find_platform(name: &str, given: Option<&str>) -> Result<PathBuf> {
-    // the Darwin SDK `x86sim dev setup sdk --xip` registered, where SwiftPM keeps it (~/.swiftpm when there is no
-    // XDG_CONFIG_HOME and no ~/.config/swiftpm, as on a stock Ubuntu), then ~/.config's
-    let registered = crate::dev::sdk_bundle().join("Developer/Platforms");
-    let xdg = crate::dev::home().join(".config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms");
+    // the Darwin SDK `x86sim dev setup sdk --xip` registered, where SwiftPM keeps it (dev::darwin_bundle())
+    let registered = crate::dev::darwin_bundle().join("Developer/Platforms");
     let env = std::env::var("X86SIM_XCTEST_PLATFORMS").ok();
-    let cands: Vec<PathBuf> = [given.map(PathBuf::from), env.map(PathBuf::from), Some(crate::aot::repo_root().join("sdks")), Some(registered), Some(xdg)]
+    let cands: Vec<PathBuf> = [given.map(PathBuf::from), env.map(PathBuf::from), Some(crate::aot::repo_root().join("sdks")), Some(registered)]
         .into_iter()
         .flatten()
         .filter(|c| !c.as_os_str().is_empty())

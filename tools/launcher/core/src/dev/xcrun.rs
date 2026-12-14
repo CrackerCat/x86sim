@@ -50,8 +50,8 @@ trait Look {
     /// an SDK's version (its SDKSettings.json or .plist)
     fn version(&self, settings: &Path) -> Option<String>;
     fn env(&self, k: &str) -> Option<String>;
-    fn home(&self) -> PathBuf;
-    fn is_dir(&self, p: &Path) -> bool;
+    /// the Darwin SDK bundle (dev::darwin_bundle())
+    fn bundle(&self) -> PathBuf;
 }
 
 struct Host;
@@ -74,11 +74,8 @@ impl Look for Host {
     fn env(&self, k: &str) -> Option<String> {
         std::env::var(k).ok().filter(|v| !v.is_empty())
     }
-    fn home(&self) -> PathBuf {
-        super::home()
-    }
-    fn is_dir(&self, p: &Path) -> bool {
-        p.is_dir()
+    fn bundle(&self) -> PathBuf {
+        super::darwin_bundle()
     }
 }
 
@@ -229,15 +226,7 @@ fn general(args: &[String], l: &dyn Look) -> Do {
     if args.first().is_some_and(|a| a == "simctl") {
         return Do::Simctl(args[1..].to_vec());
     }
-    // the Darwin SDK bundle as the flutter shims find it ($DARWIN_SDK_BUNDLE, else SwiftPM's in ~/.config, ~/.swiftpm)
-    let bundle = l.env("DARWIN_SDK_BUNDLE").map(PathBuf::from).unwrap_or_else(|| {
-        let b = l.env("XDG_CONFIG_HOME").map_or_else(|| l.home().join(".config"), PathBuf::from).join("swiftpm/swift-sdks/darwin.artifactbundle");
-        if l.is_dir(&b) {
-            b
-        } else {
-            l.home().join(".swiftpm/swift-sdks/darwin.artifactbundle")
-        }
-    });
+    let bundle = l.bundle();
     let path_of = |sdk: &str| sdk_path(&bundle, platform_of(sdk).map_or("iPhoneOS", |p| p.0));
     // inside a build (Xcode sets SDKROOT to the SDK's path or name) xcrun follows it
     let mut sdk = match l.env("SDKROOT") {
@@ -389,8 +378,7 @@ pub fn run_dotnet(argv: Vec<OsString>) -> Result<i32> {
 }
 
 fn dotnet(args: &[String], l: &dyn Look) -> Do {
-    let b =
-        l.env("DARWIN_BUNDLE").map(PathBuf::from).unwrap_or_else(|| l.env("XDG_CONFIG_HOME").map_or_else(|| l.home().join(".config"), PathBuf::from).join("swiftpm/swift-sdks/darwin.artifactbundle"));
+    let b = l.bundle();
     let plat = |sdk: &str| platform_of(sdk).map_or("MacOSX", |p| p.0);
     let version = |p: &str| match l.version(&sdk_path(&b, p).join("SDKSettings.plist")) {
         Some(v) => Do::Out(v, 0),
@@ -616,17 +604,11 @@ mod tests {
         fn version(&self, f: &Path) -> Option<String> {
             f.starts_with("/b/Developer/Platforms/iPhoneSimulator.platform").then(|| "27.2".into())
         }
-        fn env(&self, k: &str) -> Option<String> {
-            match k {
-                "DARWIN_SDK_BUNDLE" | "DARWIN_BUNDLE" => Some("/b".into()),
-                _ => None,
-            }
+        fn env(&self, _: &str) -> Option<String> {
+            None
         }
-        fn home(&self) -> PathBuf {
-            "/h".into()
-        }
-        fn is_dir(&self, _: &Path) -> bool {
-            false
+        fn bundle(&self) -> PathBuf {
+            "/b".into()
         }
     }
 
