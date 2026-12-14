@@ -5,7 +5,7 @@
 //! - a background app after APP s, the KEEP most recent after LAST s, on a positive background signal re-checked with
 //!   a fresh openurl answer right before the kill. Never an app touched in the last INPUT s, any app while a UI test's
 //!   runner lives, an app under LLDB, or an audio-mode app that streams. Going to the background touches the
-//!   memory-warning file;
+//!   memory-warning file (not on --status, nor for a UI service never seen in front);
 //! - UI services (Spotlight, DockFolderViewService) showing nothing, after UISVC s;
 //! - idle-exit daemons (tracked, clean, CPU-idle) after IDLE s, HOT ones after IDLE_HOT s while an app is in front or
 //!   the phone was touched lately; DEMAND daemons and .xpc services likewise; DIRTY_OK ones even dirty after DIRTY_IDLE s.
@@ -792,7 +792,10 @@ impl Jetsam {
                 fg_app |= !uisvc;
                 continue;
             }
-            if self.seen[&r.key].bg.is_none() {
+            // A status query has no previous observations. Nor is a UI service
+            // first seen in the background an app leaving the foreground.
+            let st = &self.seen[&r.key];
+            if !status && st.bg.is_none() && (!uisvc || st.fg_seen > 0.0) {
                 self.memory_warning(now);
             }
             let st = self.seen.get_mut(&r.key).unwrap();
@@ -1096,6 +1099,44 @@ mod tests {
         let fore = |j: &mut Jetsam, now: f64| j.app_view(&r, false, None, Some(&f), 0.0, now).1;
         assert!(fore(&mut j, 100.0).contains(&"bootstrapping".to_string()));
         assert!(!fore(&mut j, super::LAUNCH_MAX + 1.0).contains(&"bootstrapping".to_string()));
+    }
+
+    /// A memory warning is a background transition: never from --status, nor a UI service first seen in the
+    /// background (Spotlight at boot); an app first seen there still raises one
+    #[test]
+    fn warning_requires_a_background_event_outside_status() {
+        let cfg = Config {
+            data: std::env::temp_dir().join(format!("x86sim-warning-{}", std::process::id())),
+            warn: true, knobs: KNOBS.into_iter().collect(), ..Default::default()
+        };
+        let check = |exe: &str, status: bool, first_in_front: bool| {
+            let mut j = Jetsam::new(cfg.clone(), 0.0);
+            let mut w = Simulated {
+                cfg: cfg.clone(),
+                s: Sweep {
+                    now: 1000.0, procs: vec![(1, 101, exe.into(), 1.0, 0.0)],
+                    susp: Some(vec![]), jetsam: Some(vec![]), front: None, fresh: None,
+                    start_of: HashMap::new(), status, verbose: false,
+                },
+                killed: vec![],
+            };
+            if first_in_front {
+                j.sweep(&mut w, false, status);
+            }
+            w.s.now = 1002.0;
+            w.s.susp = Some(vec![(1, 1002.0)]);
+            j.sweep(&mut w, false, status);
+            w.s.now = 1015.0; // past WARN_EVERY, still the same background interval
+            j.sweep(&mut w, false, status);
+            j.warned
+        };
+        let service = "/Applications/Spotlight.app/Spotlight";
+        let app = "/Applications/Example.app/Example";
+        assert_eq!(check(app, true, false), 0.0);
+        assert_eq!(check(service, false, false), 0.0);
+        assert_eq!(check(service, false, true), 1002.0);
+        assert_eq!(check(app, false, true), 1002.0);
+        assert_eq!(check(app, false, false), 1002.0);
     }
 
     /// issue #295: MTLCompilerService and pkd going (not by a reclaim) and starting are logged; the first sweep, other
