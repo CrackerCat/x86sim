@@ -201,6 +201,14 @@ await search("logt");
 ok(await waitFor("!!document.querySelector('[data-pool-group=\"Offline\"] [data-device=\"device-a64-logtest\"]') && !document.querySelector('[data-pool-group=\"testpool\"]')"), "Search: a match keeps its group; a pool with no match is hidden");
 await search("");
 ok(await waitFor("!!document.querySelector('[data-pool-group=\"testpool\"]')"), "…cleared, every group again");
+// a pool's member in the table: its pool beside its name, and only Open (its pool starts, stops and releases it, as in the list)
+writeFileSync(join(T, "root/var/pool/testpool.json"), JSON.stringify({ pool: "testpool", model: "iPhone 17 Pro", cost_mb: 2000, members: { "device-a64-logtest": { id: "device-a64-logtest", state: "free", note: "" } } }));
+ok(await waitFor("!document.querySelector('[data-pool-group=\"Offline\"] [data-device=\"device-a64-logtest\"]')", 15000), "Pools: a member leaves Offline for its pool");
+await ev("[...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'Table').click()");
+ok(await waitFor("(() => { const r = document.querySelector('table[data-device-table] tr[data-device=\"device-a64-logtest\"]'); return !!r && r.innerText.includes('testpool') && !r.querySelector('button[aria-label=\"Start logtest\"], button[aria-haspopup=menu]'); })()"), "Table: a pool's member shows its pool, with no Start and no menu of its own");
+await ev("[...document.querySelectorAll('[aria-label=\"View\"] [role=radio]')].find(b => b.textContent.trim() === 'List').click()");
+writeFileSync(join(T, "root/var/pool/testpool.json"), JSON.stringify({ pool: "testpool", model: "iPhone 17 Pro", cost_mb: 2000, members: {} }));
+ok(await waitFor("!!document.querySelector('[data-pool-group=\"Offline\"] [data-device=\"device-a64-logtest\"]')", 15000), "…out of the pool, back in Offline");
 
 // ---- tooltips: inside the window, never over a device screen, wrapping when long
 // a screen's visible box: its rectangle cut by the window and every ancestor that clips (what the eye sees)
