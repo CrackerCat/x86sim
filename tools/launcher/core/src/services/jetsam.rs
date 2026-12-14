@@ -11,6 +11,7 @@
 //!   the phone was touched lately; DEMAND daemons and .xpc services likewise; DIRTY_OK ones even dirty after DIRTY_IDLE s.
 //!
 //! Each quick relaunch after a kill doubles the grace (up to MAX s); a daemon back within INSTANT s twice is kept.
+//! TEST_SVC daemons are not reclaimed while an `x86sim test` run holds the device (then after IDLE s from its end).
 //! Inputs, from Darling's libsystem_kernel: private/var/run/x86sim-suspended/<pid> and x86sim-jetsam/<pid> ("<band>
 //! <dirty flags: 1 tracked, 2 idle exit, 4 dirty> <user data> <darwin bg> <role>"). The policy runs over a [`World`]:
 //! the phone ([`Live`]) or a recorded scenario (`--simulate`, tests/cli/jetsam-guards.py).
@@ -69,6 +70,9 @@ const NEVER_EXT: &[&str] = &["MercuryPosterExtension.appex/"];
 const WATCHED: &[&str] = &["MTLCompilerService", "pkd"];
 /// UI services reclaimed like background apps once they show nothing (RAM 4, RAM 15)
 const UISVC: &[&str] = &["Spotlight.app/", "DockFolderViewService.app/"];
+/// The test and install services an `x86sim test` run needs between its test processes (installing, switching
+/// targets): their idle clock does not run while one holds its lock (crate::xctest::active)
+const TEST_SVC: &[&str] = &["testmanagerd", "installd", "installcoordinationd", "com.apple.MobileInstallationHelperService"];
 
 #[derive(Clone, Debug)]
 pub struct Proc {
@@ -859,6 +863,7 @@ impl Jetsam {
         // HOT's long grace is for app opens: not at an untouched home screen
         let warm = now - inp.max(self.start) < self.cfg.k("IDLE_HOT");
         let host_apps = app_rows.iter().any(|&i| !has_any(&rows[i].exe, UISVC));
+        let tests_active = testing || crate::xctest::active(&self.cfg.data);
         for r in &rows {
             if r.exe.contains(".appex/") {
                 if (self.cfg.webkit_with_app && r.exe.contains("com.apple.WebKit.") && host_apps) || has_any(&r.exe, NEVER_EXT) {
@@ -878,7 +883,10 @@ impl Jetsam {
                 continue;
             }
             let st = self.seen.get_mut(&r.key).unwrap();
-            if !r.idle || (dirty & 4 != 0 && !self.cfg.dirty_ok.contains(name)) {
+            // A target can exit before the next one installs or attaches.
+            // Let these services earn a full idle interval after the run.
+            let in_use = tests_active && TEST_SVC.contains(&name);
+            if in_use || !r.idle || (dirty & 4 != 0 && !self.cfg.dirty_ok.contains(name)) {
                 st.clean = None;
                 continue;
             }
@@ -1213,5 +1221,36 @@ mod tests {
         let me = std::process::id().to_string();
         assert!(!cgroup_covers(&listed, &["10".into(), me]));
         assert!(cgroup_covers(&listed, &["10".into(), "4294967294".into()]));
+    }
+
+    #[test]
+    fn between_targets_only_the_test_services_keep_their_idle_grace() {
+        let data = std::env::temp_dir().join(format!("x86sim-test-services-{}", std::process::id()));
+        let work = crate::xctest::work_root(&data);
+        std::fs::create_dir_all(&work).unwrap();
+        let lock = std::fs::File::open(&work).unwrap();
+        lock.try_lock_shared().unwrap();
+        let cfg = Config { data: data.clone(), knobs: KNOBS.into_iter().collect(), daemons: true, ..Default::default() };
+        let mut j = Jetsam::new(cfg.clone(), 0.0);
+        let sweep = |j: &mut Jetsam, now: f64, other: bool| {
+            let mut daemons = vec!["testmanagerd", "installd", "installcoordinationd", "com.apple.MobileInstallationHelperService"];
+            if other {
+                daemons.push("unrelated");
+            }
+            let s = Sweep {
+                now,
+                procs: daemons.iter().zip(1..).map(|(n, pid)| (pid, 100 + pid, format!("/usr/libexec/{n}"), 1.0, 0.0)).collect(),
+                jetsam: Some((1..=daemons.len() as i64).map(|pid| (pid, 5.0, vec![0, 3])).collect()),
+                susp: Some(vec![]), front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+            };
+            j.sweep(&mut Simulated { cfg: cfg.clone(), s, killed: vec![] }, false, false)
+        };
+        assert!(sweep(&mut j, 1000.0, true).is_empty());
+        assert!(sweep(&mut j, 1010.0, true).is_empty());
+        assert_eq!(sweep(&mut j, 1050.0, true), [105]);
+        drop(lock);
+        assert!(sweep(&mut j, 1052.0, false).is_empty());
+        assert_eq!(sweep(&mut j, 1084.0, false), [101, 102, 103, 104]);
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

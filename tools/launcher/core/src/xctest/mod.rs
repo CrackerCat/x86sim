@@ -30,6 +30,56 @@ use std::path::{Path, PathBuf};
 
 pub use args::{main, run_json, Args, Xcodebuild};
 
+pub(crate) fn work_root(data: &Path) -> PathBuf {
+    data.join("tmp/x86sim-xctest")
+}
+
+/// Keep the phone's test and install services across installs and gaps
+/// between test processes. A shared lock on the existing work directory
+/// covers concurrent runs and disappears even if the host runner dies.
+/// It waits: jetsam's probe ([`active`]) holds the lock exclusively for an
+/// instant, and a try here would then leave the whole run unprotected.
+fn hold_services(data: &Path) -> Option<std::fs::File> {
+    let dir = std::fs::File::open(work_root(data)).ok()?;
+    dir.lock_shared().ok()?;
+    Some(dir)
+}
+
+pub(crate) fn active(data: &Path) -> bool {
+    std::fs::File::open(work_root(data)).is_ok_and(|dir| matches!(dir.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn activity_is_per_phone_and_ends_with_the_last_runner() {
+        let tmp = std::env::temp_dir().join(format!("x86sim-active-{}", std::process::id()));
+        let data = tmp.join("one");
+        assert!(!active(&data));
+        std::fs::create_dir_all(work_root(&data)).unwrap();
+        assert!(!active(&data));
+        let a = hold_services(&data).unwrap();
+        let b = hold_services(&data).unwrap();
+        assert!(active(&data));
+        assert!(!active(&tmp.join("two")));
+        drop(a);
+        assert!(active(&data));
+        drop(b);
+        assert!(!active(&data));
+        // a runner starting while jetsam's probe holds the lock waits for it, not running unprotected
+        let probe = std::fs::File::open(work_root(&data)).unwrap();
+        probe.try_lock().unwrap();
+        let d = data.clone();
+        let t = std::thread::spawn(move || hold_services(&d).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(probe);
+        assert!(t.join().unwrap());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
 /// Linux's / as processes in a device see it
 pub const DV: &str = crate::rundir::DARLING_VIEW;
 
