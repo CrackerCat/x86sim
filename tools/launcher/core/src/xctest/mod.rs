@@ -37,9 +37,11 @@ pub(crate) fn work_root(data: &Path) -> PathBuf {
 /// Keep the phone's test and install services across installs and gaps
 /// between test processes. A shared lock on the existing work directory
 /// covers concurrent runs and disappears even if the host runner dies.
+/// It waits: jetsam's probe ([`active`]) holds the lock exclusively for an
+/// instant, and a try here would then leave the whole run unprotected.
 fn hold_services(data: &Path) -> Option<std::fs::File> {
     let dir = std::fs::File::open(work_root(data)).ok()?;
-    dir.try_lock_shared().ok()?;
+    dir.lock_shared().ok()?;
     Some(dir)
 }
 
@@ -66,6 +68,14 @@ mod activity_tests {
         assert!(active(&data));
         drop(b);
         assert!(!active(&data));
+        // a runner starting while jetsam's probe holds the lock waits for it, not running unprotected
+        let probe = std::fs::File::open(work_root(&data)).unwrap();
+        probe.try_lock().unwrap();
+        let d = data.clone();
+        let t = std::thread::spawn(move || hold_services(&d).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(probe);
+        assert!(t.join().unwrap());
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }

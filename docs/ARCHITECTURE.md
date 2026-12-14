@@ -301,8 +301,10 @@ state). An app is killed only on a positive background signal (RunningBoard susp
 role, RunningBoard's state as the openurl job reports it) and never while it is visible or was in front at the last
 touch; an app going to the background also raises the simulator's memory warning. Daemons every app launch talks to
 get a longer grace, as do all daemons while an app is in front; something relaunched right after a kill doubles its
-grace each time. On iPad, chronod's widget renderer runs as an app and is not taken for the app in front. The grace
-times are `X86SIM_JETSAM_*` variables listed in `core/src/services/jetsam.rs`. `X86SIM_JETSAM=0` turns it off.
+grace each time. While an `x86sim test` run holds a device (a shared lock on its `tmp/x86sim-xctest`), the test and
+install services (testmanagerd, installd, ...) are not reclaimed, also between its test processes. On iPad, chronod's
+widget renderer runs as an app and is not taken for the app in front. The grace times are `X86SIM_JETSAM_*` variables
+listed in `core/src/services/jetsam.rs`. `X86SIM_JETSAM=0` turns it off.
 
 Other memory measures: the frame ring's idle trim and skipped repeated frames (below), the translator's file trim and
 shared AOT image pages (above), pool devices

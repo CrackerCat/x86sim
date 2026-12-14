@@ -9,6 +9,7 @@
 //! - UI services (Spotlight, DockFolderViewService) showing nothing, after UISVC s;
 //! - idle-exit daemons (tracked, clean, CPU-idle) after IDLE s, HOT ones after IDLE_HOT s while an app is in front or
 //!   the phone was touched lately; DEMAND daemons and .xpc services likewise; DIRTY_OK ones even dirty after DIRTY_IDLE s.
+//!   TEST_SVC ones not while an `x86sim test` run holds the device (then IDLE s from its end).
 //!
 //! Each quick relaunch after a kill doubles the grace (up to MAX s); a daemon back within INSTANT s twice is kept.
 //! Inputs, from Darling's libsystem_kernel: private/var/run/x86sim-suspended/<pid> and x86sim-jetsam/<pid> ("<band>
@@ -69,6 +70,9 @@ const NEVER_EXT: &[&str] = &["MercuryPosterExtension.appex/"];
 const WATCHED: &[&str] = &["MTLCompilerService", "pkd"];
 /// UI services reclaimed like background apps once they show nothing (RAM 4, RAM 15)
 const UISVC: &[&str] = &["Spotlight.app/", "DockFolderViewService.app/"];
+/// The test and install services an `x86sim test` run needs between its test processes (installing, switching
+/// targets): their idle clock does not run while one holds its lock (crate::xctest::active)
+const TEST_SVC: &[&str] = &["testmanagerd", "installd", "installcoordinationd", "com.apple.MobileInstallationHelperService"];
 
 #[derive(Clone, Debug)]
 pub struct Proc {
@@ -838,7 +842,7 @@ impl Jetsam {
             let st = self.seen.get_mut(&r.key).unwrap();
             // A target can exit before the next one installs or attaches.
             // Let these services earn a full idle interval after the run.
-            let in_use = tests_active && matches!(name, "testmanagerd" | "installd" | "installcoordinationd" | "com.apple.MobileInstallationHelperService");
+            let in_use = tests_active && TEST_SVC.contains(&name);
             if in_use || !r.idle || (dirty & 4 != 0 && !self.cfg.dirty_ok.contains(name)) {
                 st.clean = None;
                 continue;
