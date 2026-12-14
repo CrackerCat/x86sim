@@ -283,8 +283,9 @@ impl Build {
         for r in s.list("LD_RUNPATH_SEARCH_PATHS") {
             f.extend(["-Xlinker".into(), "-rpath".into(), "-Xlinker".into(), r]);
         }
-        // on unless the project turns it off, as in Xcode: a project that does not set it still links with -dead_strip
-        // there (Xcode 27.1; tests/xctest-parity's golden build_tasks.json show it for XCTestDemo, which sets nothing)
+        // on unless the project turns it off, as in Xcode: YES in Xcode's defaults (COMMON), so a project that does not
+        // set it still links with -dead_strip (Xcode 27.1; tests/xctest-parity's golden build_tasks.json show it for
+        // XCTestDemo, which sets nothing)
         if s.yes("DEAD_CODE_STRIPPING", true) {
             f.extend(["-Xlinker".into(), "-dead_strip".into()]);
         }
@@ -312,5 +313,59 @@ impl Build {
         f.extend(rts.pop());
         f.extend(s.list("OTHER_LDFLAGS"));
         f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::settings::{Layer, Settings};
+    use super::super::{Build, COMMON};
+
+    fn build() -> Build {
+        let t = String::new;
+        Build {
+            sdk: "iphonesimulator".into(),
+            platform: "iPhoneSimulator",
+            os: "ios",
+            env: "simulator",
+            dt_key: "IPHONEOS_DEPLOYMENT_TARGET",
+            bundle: t(),
+            platform_dir: t(),
+            sdkroot: "/S".into(),
+            sdk_version: "27.2".into(),
+            toolchain: "/nonexistent".into(),
+            tc: t(),
+            clang: t(),
+            swiftc: t(),
+            ld: "/ld".into(),
+            ar: t(),
+            dd: t(),
+            cfg: "Debug".into(),
+            arch: "arm64",
+            shims: vec![],
+            ws: Default::default(),
+            overrides: Layer::new(),
+            ctx: vec![],
+            product_owner: Default::default(),
+        }
+    }
+
+    #[test]
+    fn dead_strip_by_default() {
+        // Xcode's defaults as the lowest level (their {names} left as they are), then the project's
+        let common: Layer = COMMON.split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let project = |kv: &[(&str, &str)]| -> Layer { kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let strips = |s: &Settings| build().link_flags(s).windows(2).any(|w| w == ["-Xlinker", "-dead_strip"]);
+        let s = Settings::new(vec![common.clone(), project(&[])]);
+        assert_eq!(s.get("DEAD_CODE_STRIPPING"), "YES");
+        assert!(strips(&s));
+        let s = Settings::new(vec![common.clone(), project(&[("DEAD_CODE_STRIPPING", "NO")])]);
+        assert_eq!(s.get("DEAD_CODE_STRIPPING"), "NO");
+        assert!(!strips(&s));
+        // a project that only reads it: Xcode's YES
+        let s = Settings::new(vec![common, project(&[("STRIP_FLAG", "$(DEAD_CODE_STRIPPING)")])]);
+        assert_eq!(s.get("STRIP_FLAG"), "YES");
+        // no default level at all (flags.rs's own default)
+        assert!(strips(&Settings::new(vec![project(&[])])));
     }
 }
