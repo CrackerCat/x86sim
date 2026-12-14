@@ -126,8 +126,9 @@ url = "https://github.com/x86sim/swift/releases/download/swift-{version}-x86sim1
 sha256.x86_64 = "978e7ee872acedea82c373d62f1764b15d9d2c9fae9e36cb095588f4fb2af01d"
 
 # Ubuntu 24.04's libxml2 and the ICU it links, for the Swift toolchain's lldb (core swiftlldb.rs): swift.org's Ubuntu
-# 24.04 build links libxml2.so.2, which newer distributions no longer have (Ubuntu 26.04 ships libxml2.so.16). Only
-# what the host lacks is unpacked, into x86sim-dev/swift-lldb/lib. Launchpad keeps every published package at this URL
+# 24.04 build links libxml2.so.2, which distributions with libxml2 2.14+ no longer have (libxml2.so.16). Ubuntu 26.04
+# gets swift.org's 26.04 build: this is for a 24.04 build an older x86Sim installed there and other distributions on
+# the 24.04 build. Only what the host lacks is unpacked, into x86sim-dev/swift-lldb/lib. Launchpad keeps every published package at this URL
 # (the archive's pool drops superseded ones); the hashes are those of noble-updates' signed Packages index.
 [lldb_libs]
 version = "noble"
