@@ -1,5 +1,5 @@
-// Compile like host/ideagent/ideagent.m (-fobjc-arc -framework Foundation) and run with
-// x86sim --phone PHONE spawn /absolute/path/to/the/probe. It needs Foundation alone.
+// Built by build/mac-build-arm64-tests.sh (ideagent-attachments.sim); run with
+// x86sim --phone PHONE spawn /absolute/path/to/ideagent-attachments.sim. It needs Foundation alone.
 #define main ideagent_entry
 #import "../../host/ideagent/ideagent.m"
 #undef main

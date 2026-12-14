@@ -18,6 +18,8 @@ xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/threxit.sim" "$S/threxit.m"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/plist.sim" "$S/plist.m"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/crashsig.sim" "$S/crashsig.m"
+# host/ideagent's attachment fields: a deferred XCTest attachment is read without undefined-key exceptions
+xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -Wno-deprecated-declarations -framework Foundation -o "$O/ideagent-attachments.sim" "$S/ideagent-attachments.m"
 # GitHub issue #264: open_dprotected_np & co. with a bad path (EFAULT, not a fault in the thunk), openat_dprotected_np
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/dprotfault.sim" "$S/dprotfault.m"
 # GitHub issue #264: a program's own XNU system calls (svc #0x80, x16 = number; Unity's indirect form)
