@@ -436,7 +436,8 @@ pub fn ErrorLine(#[props(into)] text: String, action: Option<Element>, #[props(d
 }
 
 /// A button that runs a check: while it runs it says so (a turning icon, "Checking…", busy, not pressable again)
-/// and a status line tells assistive technology; `busy` is the caller's (it knows when the check ended)
+/// and a status line tells assistive technology; `busy` is the caller's (it knows when the check ended). Busy, it is
+/// aria-disabled, not disabled: a disabled button loses the focus (it went to the page), this one keeps it.
 #[component]
 pub fn CheckButton(
     #[props(into)] label: String,
@@ -446,9 +447,9 @@ pub fn CheckButton(
     #[props(default, into)] aria_label: String,
 ) -> Element {
     rsx! {
-        button { class: "{class}", r#type: "button", disabled: busy, "aria-busy": "{busy}",
+        button { class: "{class}", r#type: "button", "aria-disabled": "{busy}", "aria-busy": "{busy}",
             "aria-label": if aria_label.is_empty() { None } else { Some(if busy { format!("{aria_label}, checking") } else { aria_label.clone() }) },
-            onclick: move |_| onclick.call(()),
+            onclick: move |_| if !busy { onclick.call(()) },
             Icon { name: "refresh-cw", class: if busy { "motion-safe:animate-spin" } else { "" } }
             if busy { "Checking…" } else { "{label}" }
         }
