@@ -42,7 +42,7 @@ function cleanup() { for (const p of procs) try { process.kill(p.pid, "SIGTERM")
 process.on("exit", () => { cleanup(); try { rmSync(T, { recursive: true, force: true }); } catch {} });
 const deadline = setTimeout(() => { console.error("frames: timed out"); cleanup(); process.exit(3); }, 300000);
 
-const env = { ...process.env, XDG_RUNTIME_DIR: join(T, "rt"), XDG_CONFIG_HOME: join(T, "cfg"), XDG_STATE_HOME: join(T, "state"), X86SIM_ROOT: join(T, "root"), X86SIM_SCRATCH: join(T, "scratch"), X86SIM_NO_AUTO_AOT: "1" };
+const env = { ...process.env, XDG_RUNTIME_DIR: join(T, "rt"), XDG_CONFIG_HOME: join(T, "cfg"), XDG_STATE_HOME: join(T, "state"), X86SIM_ROOT: join(T, "root"), X86SIM_SCRATCH: join(T, "scratch"), X86SIM_NO_AUTO_AOT: "1", X86SIM_LIMITS_DIR: join(T, "limits") };
 if (!liveHub) procs.push(spawn(x86sim, ["serve", "run", "--listen", `127.0.0.1:${port}`], { env, stdio: ["ignore", "ignore", "ignore"] }));
 const base = liveHub || `http://127.0.0.1:${port}`;
 for (let i = 0; i < 100; i++) { try { if ((await fetch(base + "/api/me", { headers: { "X-X86sim": "1" } })).ok) break; } catch {} await sleep(100); }

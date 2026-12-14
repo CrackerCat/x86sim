@@ -80,7 +80,7 @@ function cleanup() { for (const p of procs) try { process.kill(p.pid, "SIGTERM")
 process.on("exit", () => { cleanup(); try { rmSync(T, { recursive: true, force: true }); } catch {} });
 const deadline = setTimeout(() => { console.error("hub-a11y: timed out"); cleanup(); process.exit(3); }, 480000);
 
-const env = { ...process.env, XDG_RUNTIME_DIR: join(T, "rt"), XDG_CONFIG_HOME: join(T, "cfg"), XDG_STATE_HOME: join(T, "state"), X86SIM_ROOT: join(T, "root"), X86SIM_SCRATCH: join(T, "scratch"), X86SIM_NO_AUTO_AOT: "1", X86SIM_DEVICEMODELS: join(T, "devicemodels") };
+const env = { ...process.env, XDG_RUNTIME_DIR: join(T, "rt"), XDG_CONFIG_HOME: join(T, "cfg"), XDG_STATE_HOME: join(T, "state"), X86SIM_ROOT: join(T, "root"), X86SIM_SCRATCH: join(T, "scratch"), X86SIM_NO_AUTO_AOT: "1", X86SIM_DEVICEMODELS: join(T, "devicemodels"), X86SIM_LIMITS_DIR: join(T, "limits") };
 const srv = spawn(x86sim, ["serve", "run", "--listen", `127.0.0.1:${port}`], { env, stdio: ["ignore", "pipe", "pipe"] });
 procs.push(srv);
 const base = `http://127.0.0.1:${port}`;
