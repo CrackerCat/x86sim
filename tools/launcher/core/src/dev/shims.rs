@@ -733,8 +733,9 @@ fn link_arch(a: &[String]) -> String {
 /// links, the first definition kept (two object files, or a link without -dead_strip, stay an error). lld refuses
 /// them all. The link runs as given (its output as usual); only when it fails on duplicate symbols alone, lld runs once
 /// more without -demangle for the raw names, each such definition is made weak in a copy of its library (the link's
-/// slice of a universal one), a warning says so, and the link runs again: Element X's two Rust libraries (MatrixRTC,
-/// the WYSIWYG composer) both define rust_eh_personality. Any other failure: lld's own messages, from its one run.
+/// slice of a universal one), a warning says so (x86Sim's own line: whether Apple's ld prints one too is not checked
+/// against a Mac yet), and the link runs again: Element X's two Rust libraries (MatrixRTC, the WYSIWYG composer) both
+/// define rust_eh_personality. Any other failure: lld's own messages, from its one run.
 fn link_dead_strip(real: &Path, mut a: Vec<String>) -> Result<i32> {
     let arch = link_arch(&a);
     let work = super::dev_home().join(format!("cache/ld-weak/{}", std::process::id()));
