@@ -5,7 +5,7 @@
 //! - a background app after APP s, the KEEP most recent after LAST s, on a positive background signal re-checked with
 //!   a fresh openurl answer right before the kill. Never an app touched in the last INPUT s, any app while a UI test's
 //!   runner lives, an app under LLDB, or an audio-mode app that streams. Going to the background touches the
-//!   memory-warning file;
+//!   memory-warning file (not on --status, nor for a UI service never seen in front);
 //! - UI services (Spotlight, DockFolderViewService) showing nothing, after UISVC s;
 //! - idle-exit daemons (tracked, clean, CPU-idle) after IDLE s, HOT ones after IDLE_HOT s while an app is in front or
 //!   the phone was touched lately; DEMAND daemons and .xpc services likewise; DIRTY_OK ones even dirty after DIRTY_IDLE s.
@@ -755,7 +755,7 @@ impl Jetsam {
             // A status query has no previous observations. Nor is a UI service
             // first seen in the background an app leaving the foreground.
             let st = &self.seen[&r.key];
-            if !status && st.bg.is_none() && (!uisvc || st.fg_seen != 0.0) {
+            if !status && st.bg.is_none() && (!uisvc || st.fg_seen > 0.0) {
                 self.memory_warning(now);
             }
             let st = self.seen.get_mut(&r.key).unwrap();
@@ -1043,8 +1043,8 @@ mod tests {
         assert!(!fore(&mut j, super::LAUNCH_MAX + 1.0).contains(&"bootstrapping".to_string()));
     }
 
-    /// issue #295: MTLCompilerService and pkd going (not by a reclaim) and starting are logged; the first sweep, other
-    /// processes and a reclaimed one are not
+    /// A memory warning is a background transition: never from --status, nor a UI service first seen in the
+    /// background (Spotlight at boot); an app first seen there still raises one
     #[test]
     fn warning_requires_a_background_event_outside_status() {
         let cfg = Config {
@@ -1081,6 +1081,8 @@ mod tests {
         assert_eq!(check(app, false, false), 1002.0);
     }
 
+    /// issue #295: MTLCompilerService and pkd going (not by a reclaim) and starting are logged; the first sweep, other
+    /// processes and a reclaimed one are not
     #[test]
     fn watched_daemons_logged() {
         let p = |dpid: i64, exe: &str, start: f64| (dpid, Proc { lpid: dpid + 1000, exe: exe.into(), start, cpu: 0.0 });
