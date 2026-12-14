@@ -54,3 +54,14 @@
 
 - Any change to tools/launcher/web (the hub page) follows .claude/skills/hub-ui/SKILL.md: accessible to people and
   AI agents (WCAG 2.2 AA, checked by tests/hub-web/a11y.mjs), Tailwind defaults, strict CSP, conventional Dioxus.
+
+## Credit AI agents
+
+- Every commit made with an AI agent's help ends its message with a `Co-Authored-By:` trailer naming the agent and
+  model actually used, e.g. `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. One trailer per agent that
+  wrote part of it; a commit no agent touched has none.
+- Every pull request made with an AI agent's help says so at the end of its description, naming the agent (e.g.
+  "🤖 Generated with [Claude Code](https://claude.com/claude-code)").
+- This applies to contributors' pull requests too. One whose commits or description lack the credit is labelled
+  `waiting: author` and not merged until the commits are amended (`git commit --amend` / `git rebase -i`, adding the
+  trailer), force-pushed and the description updated. Reviewing it can go ahead meanwhile.
