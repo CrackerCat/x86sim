@@ -587,7 +587,7 @@ pub fn llvm_swiftbuild(args: Vec<OsString>) -> Result<i32> {
         return Err(e).with_context(|| real.display().to_string());
     }
     let val = |k: &str, n: usize| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1 + n)).cloned();
-    let arch = val("-arch", 0).unwrap_or_else(|| "arm64".into());
+    let arch = link_arch(&a);
     let triple = match (val("-platform_version", 0), val("-platform_version", 1)) {
         (Some(p), Some(min)) => {
             let (os, sim) = p.strip_suffix("-simulator").map_or((p.as_str(), ""), |o| (o, "-simulator"));
@@ -622,7 +622,7 @@ pub fn llvm_swiftbuild(args: Vec<OsString>) -> Result<i32> {
         }
     }
     if a.iter().any(|x| x == "-dead_strip") {
-        return link_dead_strip(&real, a, &arch);
+        return link_dead_strip(&real, a);
     }
     let e = Command::new(&real).arg0("ld64.lld").args(&a).exec();
     Err(e).with_context(|| real.display().to_string())
@@ -636,8 +636,7 @@ pub fn ld64_xcbuild(args: Vec<OsString>) -> Result<i32> {
     let real = bundle().join("toolset/bin/ld64.lld");
     let a = strings(args);
     if a.iter().any(|x| x == "-dead_strip") {
-        let arch = a.iter().position(|x| x == "-arch").and_then(|i| a.get(i + 1)).cloned().unwrap_or_else(|| "arm64".into());
-        return link_dead_strip(&real, a, &arch);
+        return link_dead_strip(&real, a);
     }
     exec(real, &a)
 }
@@ -725,13 +724,19 @@ fn lld_run(real: &Path, a: &[String]) -> Result<Run> {
     Ok(Run { code, held: sort.held, other_errors: sort.other_errors })
 }
 
+/// `-arch`'s value in a link's arguments (arm64 when it has none)
+fn link_arch(a: &[String]) -> String {
+    a.iter().position(|x| x == "-arch").and_then(|i| a.get(i + 1)).cloned().unwrap_or_else(|| "arm64".into())
+}
+
 /// A -dead_strip link as Apple's ld does it: a symbol defined twice where a definition comes from a static library
 /// links, the first definition kept (two object files, or a link without -dead_strip, stay an error). lld refuses
 /// them all. The link runs as given (its output as usual); only when it fails on duplicate symbols alone, lld runs once
 /// more without -demangle for the raw names, each such definition is made weak in a copy of its library (the link's
 /// slice of a universal one), a warning says so, and the link runs again: Element X's two Rust libraries (MatrixRTC,
 /// the WYSIWYG composer) both define rust_eh_personality. Any other failure: lld's own messages, from its one run.
-fn link_dead_strip(real: &Path, mut a: Vec<String>, arch: &str) -> Result<i32> {
+fn link_dead_strip(real: &Path, mut a: Vec<String>) -> Result<i32> {
+    let arch = link_arch(&a);
     let work = super::dev_home().join(format!("cache/ld-weak/{}", std::process::id()));
     let mut copies: Vec<(String, PathBuf)> = vec![];
     let mut weakened: Vec<(String, String)> = vec![];
