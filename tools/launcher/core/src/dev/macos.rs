@@ -84,7 +84,7 @@ pub fn swift(argv: Vec<OsString>) -> Result<i32> {
         return super::shims::exec(&swift, &argv);
     }
     let r = parse(argv[1..].to_vec());
-    let sdks = super::shims::bundle().parent().map(Path::to_path_buf).unwrap_or_default();
+    let sdks = super::darwin_bundle().parent().map(Path::to_path_buf).unwrap_or_default();
     let mut opts = r.opts.clone();
     opts.retain(|o| o != "--skip-build");
     let target: Vec<OsString> = ["--swift-sdks-path".into(), sdks.into_os_string(), "--swift-sdk".into(), TRIPLE.into(), "--build-system".into(), "native".into()].into();
@@ -135,7 +135,7 @@ pub(crate) const MACOS_MIN: &str = "13.0";
 /// with the Darwin SDK's Swift resources and its ld64.lld (toolset/bin: the SDK's version in the load commands)
 pub fn swiftc(argv: Vec<OsString>) -> Result<i32> {
     let swiftc = super::shims::real_swiftc().context("no swiftc on PATH (x86sim dev setup swift)")?;
-    let bundle = super::shims::bundle();
+    let bundle = super::darwin_bundle();
     let extra = macos_args(&argv, std::env::var_os("SDKROOT").as_deref(), &bundle);
     super::shims::exec(&swiftc, &[extra, argv].concat())
 }

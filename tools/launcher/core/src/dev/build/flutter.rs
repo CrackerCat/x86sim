@@ -139,7 +139,7 @@ fn build_for(dir: &Path, defines: &[String], sim: bool, install: bool, say: Say)
         say(&n);
     }
     let flutter_root = std::fs::canonicalize(&flutter)?.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
-    let sdkb = crate::dev::shims::bundle();
+    let sdkb = crate::dev::darwin_bundle();
     ensure!(sdkb.is_dir(), fail("no Darwin SDK bundle: x86sim dev setup sdk"));
     // the SDK, Swift Build's configuration and products, the CocoaPods target, the Mach-O platform, Flutter's mode
     let (plat, sdk_name, mode, conf_dir, ld_platform) =

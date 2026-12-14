@@ -674,8 +674,7 @@ pub fn ld_main(argv: Vec<OsString>) -> Result<i32> {
         out.push(a.clone());
         i += 1;
     }
-    let bundle = env("DARWIN_SDK_BUNDLE").or_else(|| env("SWEETPAD_DARWIN_SDK")).map(PathBuf::from).unwrap_or_else(|| crate::dev::home().join(".config/swiftpm/swift-sdks/darwin.artifactbundle"));
-    let lld = bundle.join("toolset/bin/ld64.lld");
+    let lld = crate::dev::darwin_bundle().join("toolset/bin/ld64.lld");
     let e = Command::new(&lld).arg0("ld64.lld").args(&out).exec();
     anyhow::bail!("{}: {e}", lld.display())
 }
@@ -1115,10 +1114,7 @@ pub fn xcode_select_main(argv: Vec<OsString>) -> Result<i32> {
                 println!("{d}");
                 return Ok(0);
             }
-            let b = env("SWEETPAD_DARWIN_SDK")
-                .or_else(|| env("DARWIN_SDK_BUNDLE"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| crate::dev::xdg("XDG_CONFIG_HOME", ".config").join("swiftpm/swift-sdks/darwin.artifactbundle"));
+            let b = crate::dev::darwin_bundle();
             let d = developer_dir();
             std::fs::create_dir_all(d.join("usr/bin"))?;
             for (src, dst) in [(b.join("Developer/Platforms"), d.join("Platforms")), (b.join("Developer/Toolchains"), d.join("Toolchains"))] {

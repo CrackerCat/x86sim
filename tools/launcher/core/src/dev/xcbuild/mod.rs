@@ -40,11 +40,11 @@ fn die<T>(msg: impl std::fmt::Display) -> Result<T> {
     Err(Exit(1, format!("error: {msg}")).into())
 }
 
-/// The Darwin SDK bundle ($DARWIN_SDK_BUNDLE, else SwiftPM's)
+/// The Darwin SDK bundle (dev::darwin_bundle())
 fn sdk_bundle() -> Result<String> {
-    let b = super::shims::bundle();
+    let b = super::darwin_bundle();
     if !b.is_dir() {
-        return die("no darwin SDK bundle (x86sim dev setup registers it in ~/.config/swiftpm/swift-sdks)");
+        return die(format!("no darwin SDK bundle at {} (x86sim dev setup sdk registers it in SwiftPM's swift-sdks)", b.display()));
     }
     Ok(b.to_string_lossy().into_owned())
 }

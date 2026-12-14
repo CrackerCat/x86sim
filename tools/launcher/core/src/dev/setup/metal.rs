@@ -431,7 +431,7 @@ fn resolve_sdk_name(name: &str) -> Option<PathBuf> {
     } else {
         return None;
     };
-    let sdks_dir = shims::bundle().join(format!("Developer/Platforms/{plat}.platform/Developer/SDKs"));
+    let sdks_dir = crate::dev::darwin_bundle().join(format!("Developer/Platforms/{plat}.platform/Developer/SDKs"));
     let direct = sdks_dir.join(format!("{plat}.sdk"));
     if direct.is_dir() {
         return Some(direct);

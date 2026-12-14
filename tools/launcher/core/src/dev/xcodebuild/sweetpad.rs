@@ -12,16 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-/// The Darwin SDK bundle: $SWEETPAD_DARWIN_SDK / $DARWIN_SDK_BUNDLE, else SwiftPM's (x86sim dev setup sdk)
+/// The Darwin SDK bundle (dev::darwin_bundle(): $SWEETPAD_DARWIN_SDK / $DARWIN_SDK_BUNDLE, else SwiftPM's)
 pub fn sdk_bundle() -> Result<PathBuf> {
-    if let Some(b) = ["SWEETPAD_DARWIN_SDK", "DARWIN_SDK_BUNDLE"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
-        return Ok(b.into());
-    }
-    let b = crate::dev::sdk_bundle();
+    let b = crate::dev::darwin_bundle();
     if b.is_dir() {
         return Ok(b);
     }
-    die("no Darwin SDK bundle (x86sim dev setup sdk registers it in SwiftPM's swift-sdks)", 65)
+    die(&format!("no Darwin SDK bundle at {} (x86sim dev setup sdk registers it in SwiftPM's swift-sdks)", b.display()), 65)
 }
 
 pub fn sweetpad() -> Result<PathBuf> {
@@ -38,9 +35,8 @@ pub fn build_env() -> Result<Vec<(String, String)>> {
     let mut env = vec![("SWEETPAD_DARWIN_SDK".to_string(), b.clone()), ("DARWIN_SDK_BUNDLE".into(), b), ("SWEETPAD_NONINTERACTIVE".into(), "1".into())];
     // ld (clang links that name no linker: Darwin ones to ld64.lld), then what Podfile scripts ask of a Mac
     let extra = [helpers::ld_dir()?, helpers::cocoapods_shims()?];
-    let path = std::env::var("PATH").unwrap_or_default();
-    let rest = std::env::split_paths(&path).filter(|p| !p.as_os_str().is_empty() && !extra.contains(p));
-    env.push(("PATH".into(), std::env::join_paths(extra.iter().cloned().chain(rest))?.to_string_lossy().into_owned()));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    env.push(("PATH".into(), build_path(&extra, &path, &crate::dev::shims::toolchain())?.to_string_lossy().into_owned()));
     // package manifests evaluated as Xcode evaluates them, on macOS (manifest.rs); a user's own manifest compiler
     // stays the one it runs
     let manifest = helpers::shim("swiftbuild", "manifest-swiftc")?;
@@ -64,6 +60,21 @@ pub fn build_env() -> Result<Vec<(String, String)>> {
         env.push(("TMPDIR".into(), t.display().to_string()));
     }
     Ok(env)
+}
+
+/// sweetpad's PATH: EXTRA first, then the caller's, then the Swift toolchain's bin dir (the SWIFT_EXEC passthrough
+/// names) when it is not there yet. Swift Build on Linux takes its developer directory from the `swift` on PATH (its
+/// toolchain); with none it stops at "Could not determine path to developer directory because no extensions provided
+/// a fallback value". `x86sim dev build` gives dev::env()'s PATH, which has it; an xcodebuild from a shell that never
+/// sourced `x86sim dev env` (an editor, a script) has not. Last, so a swift the caller has on PATH stays the one used.
+fn build_path(extra: &[PathBuf], path: &std::ffi::OsStr, toolchain: &Path) -> Result<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = extra.to_vec();
+    for p in std::env::split_paths(path).chain([toolchain.to_path_buf()]) {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    Ok(std::env::join_paths(dirs)?)
 }
 
 pub fn tmpdir(env: &[(String, String)]) -> PathBuf {
@@ -769,6 +780,22 @@ mod typed_allocator_tests {
         let mut out = vec!["CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT=YES".to_string()];
         super::typed_allocator_default(&mut out);
         assert_eq!(out, ["CLANG_ENABLE_C_TYPED_ALLOCATOR_SUPPORT=YES", "CLANG_ENABLE_CPLUSPLUS_TYPED_ALLOCATOR_SUPPORT=compiler-default"]);
+    }
+}
+
+#[cfg(test)]
+mod build_path_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn swift_toolchain_is_on_swift_builds_path() {
+        let extra = [PathBuf::from("/ld"), PathBuf::from("/pods")];
+        let tc = PathBuf::from("/tc/usr/bin");
+        let path = |p: &str| super::build_path(&extra, p.as_ref(), &tc).unwrap().into_string().unwrap();
+        // a shell without swift: the toolchain comes last
+        assert_eq!(path("/usr/bin:/bin"), "/ld:/pods:/usr/bin:/bin:/tc/usr/bin");
+        // already on PATH: it stays where the caller has it; nothing twice, no empty entries
+        assert_eq!(path("/pods:/tc/usr/bin::/usr/bin"), "/ld:/pods:/tc/usr/bin:/usr/bin");
     }
 }
 
