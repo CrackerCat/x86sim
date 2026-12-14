@@ -295,12 +295,16 @@ pub fn wait_launched(inst: &Instance, pid: u32, secs: u64) -> Result<()> {
     }
 }
 
+fn device_name(dir: &Path, sfx: &str) -> String {
+    std::fs::read_to_string(dir.join("name")).map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default_name(sfx))
+}
+
 pub fn load(dir: &Path) -> Instance {
     let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let sfx = id.strip_prefix("device-a64").unwrap_or("");
     let is_default = sfx.is_empty();
     let env = env_of(dir);
-    let name = std::fs::read_to_string(dir.join("name")).map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default_name(sfx));
+    let name = device_name(dir, sfx);
     let model_id = env.get("SIMULATOR_MODEL_IDENTIFIER").cloned().unwrap_or_default();
     // <device>/model names the device type (x86sim device create): models sharing an identifier (Apple TV 4K and its
     // "at 1080p" variant) are told apart by it
@@ -386,20 +390,41 @@ pub fn list() -> Vec<Instance> {
     v
 }
 
+/// Even a CLI command such as `limits` first checks whether its name opens a
+/// phone. Read just the names at this point. Only an ambiguous match needs
+/// the full list's ordering (default first, then name and device label).
+fn matching_dirs(var: &Path, k: &str) -> Vec<PathBuf> {
+    if k.starts_with("device-a64") && !k.contains('/') && var.join(k).join("sim.env").exists() {
+        return vec![var.join(k)];
+    }
+    let mut names = Vec::new();
+    let mut suffixes = Vec::new();
+    for dir in crate::sim::device_dirs(var) {
+        let id = dir.file_name().unwrap().to_string_lossy();
+        let sfx = id.strip_prefix("device-a64").unwrap_or_default();
+        if device_name(&dir, sfx).eq_ignore_ascii_case(k) {
+            names.push(dir);
+        } else if sfx.strip_prefix('-').is_some_and(|s| s.eq_ignore_ascii_case(k)) {
+            suffixes.push(dir);
+        }
+    }
+    if names.is_empty() { suffixes } else { names }
+}
+
 /// A phone by folder (device-a64-qa), name ("QA", any case) or path.
 pub fn find(key: &str) -> Option<Instance> {
     let k = key.trim();
-    let all = list();
     let p = Path::new(k);
     if p.is_absolute() || k.contains('/') {
         let want = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        return all.into_iter().find(|i| std::fs::canonicalize(&i.dir).unwrap_or_else(|_| i.dir.clone()) == want);
+        return list().into_iter().find(|i| std::fs::canonicalize(&i.dir).unwrap_or_else(|_| i.dir.clone()) == want);
     }
-    all.iter()
-        .find(|i| i.id == k)
-        .or_else(|| all.iter().find(|i| i.name.eq_ignore_ascii_case(k)))
-        .or_else(|| all.iter().find(|i| i.id.strip_prefix("device-a64-").is_some_and(|s| s.eq_ignore_ascii_case(k))))
-        .cloned()
+    let var = repo_root().join("var");
+    match matching_dirs(&var, k).as_slice() {
+        [] => None,
+        [dir] => Some(load(dir)),
+        dirs => list().into_iter().find(|i| dirs.contains(&i.dir)),
+    }
 }
 
 /// A device named on a command line (simctl's <device>): its folder or path, name (any case), the name's suffix
@@ -1586,6 +1611,32 @@ mod shared_pss_tests {
         assert_eq!(SharedPss::every_of(&text), 12.0);
         assert_eq!(SharedPss::every_of("# every 900\n"), PSS_MAX.as_secs_f64());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lookup_prefers_folder_then_name_then_suffix() {
+        let var = std::env::temp_dir().join(format!("x86sim-lookup-{}", std::process::id()));
+        let make = |s: &str, name: &str| {
+            let dir = var.join(format!("device-a64-{s}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("sim.env"), "").unwrap();
+            std::fs::write(dir.join("name"), name).unwrap();
+            dir
+        };
+        let a = make("one", " QA\n");
+        let b = make("qa", "device-a64-one");
+        assert_eq!(matching_dirs(&var, "device-a64-one"), [a.clone()]);
+        assert_eq!(matching_dirs(&var, "qA"), [a]);
+        assert_eq!(matching_dirs(&var, "ONE"), [var.join("device-a64-one")]);
+        assert_eq!(matching_dirs(&var, "DEVICE-A64-ONE"), [b.clone()]);
+        make("other", "qa");
+        assert_eq!(matching_dirs(&var, "QA").len(), 2);
+        let unnamed = make("test-phone", "");
+        assert_eq!(matching_dirs(&var, "Test Phone"), [unnamed]);
+        std::fs::remove_file(b.join("sim.env")).unwrap();
+        assert!(matching_dirs(&var, "DEVICE-A64-ONE").is_empty());
+        assert!(matching_dirs(&var, "limits").is_empty());
+        std::fs::remove_dir_all(var).unwrap();
     }
 
     /// #308: a page's poll may take the hub's shared /proc snapshot; outside one (an action) every scan is fresh

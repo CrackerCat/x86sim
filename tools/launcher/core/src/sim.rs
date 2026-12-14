@@ -20,15 +20,17 @@ pub fn runtimes() -> Vec<(String, PathBuf)> {
     v
 }
 
-pub fn devices() -> Vec<(String, PathBuf)> {
-    let dir = repo_root().join("var");
-    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+pub(crate) fn device_dirs(var: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(var)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("device-a64") && e.path().join("sim.env").exists())
-        .map(|e| (device_label(&e.path()), e.path()))
-        .collect();
+        .map(|e| e.path())
+}
+
+pub fn devices() -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = device_dirs(&repo_root().join("var")).map(|d| (device_label(&d), d)).collect();
     v.sort();
     v
 }
