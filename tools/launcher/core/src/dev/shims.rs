@@ -670,29 +670,91 @@ fn archive_member(definer: &str) -> Option<(&str, &str)> {
     Some((&definer[..lib.len() + 2], member))
 }
 
+/// What one lld run said: its exit status, its duplicate-symbol errors (held back, not printed), whether it had
+/// errors of another kind (lld stopping at its error limit is not one)
+struct Run {
+    code: i32,
+    held: String,
+    other_errors: bool,
+}
+
+/// Sorts lld's stderr as it comes: a duplicate-symbol error (its line, its ">>>" definer lines, the blank line after)
+/// and lld's "too many errors" are held, every other line printed at once
+#[derive(Default)]
+struct Sorter {
+    held: String,
+    in_dup: bool,
+    other_errors: bool,
+}
+
+impl Sorter {
+    /// a line (with its newline): Some(line) to print now, None when held
+    fn line<'a>(&mut self, l: &'a str) -> Option<&'a str> {
+        if l.contains("error: duplicate symbol: ") {
+            self.in_dup = true;
+        } else if self.in_dup && !(l.starts_with(">>>") || l.trim().is_empty()) {
+            self.in_dup = false;
+        }
+        // lld stopping at its error limit: held with them (the link may still go through)
+        if self.in_dup || l.contains("error: too many errors emitted") {
+            self.held.push_str(l);
+            return None;
+        }
+        if l.contains(": error: ") {
+            self.other_errors = true;
+        }
+        Some(l)
+    }
+}
+
+/// lld with these arguments, its output as usual (stdout as it is, stderr line by line) but for duplicate-symbol errors
+fn lld_run(real: &Path, a: &[String]) -> Result<Run> {
+    use std::io::BufRead;
+    let mut child = Command::new(real).arg0("ld64.lld").args(a).stderr(std::process::Stdio::piped()).spawn().with_context(|| real.display().to_string())?;
+    let mut sort = Sorter::default();
+    let mut err = std::io::BufReader::new(child.stderr.take().context("lld's stderr")?);
+    let mut buf = vec![];
+    let mut out = std::io::stderr().lock();
+    while err.read_until(b'\n', &mut buf)? > 0 {
+        if let Some(l) = sort.line(&String::from_utf8_lossy(&buf)) {
+            let _ = out.write_all(l.as_bytes());
+        }
+        buf.clear();
+    }
+    let code = child.wait()?.code().unwrap_or(1);
+    Ok(Run { code, held: sort.held, other_errors: sort.other_errors })
+}
+
 /// A -dead_strip link as Apple's ld does it: a symbol defined twice where a definition comes from a static library
-/// is a warning, the first definition kept (two object files, or a link without -dead_strip, stay an error). lld
-/// refuses them all, so each such definition is made weak in a copy of its library (the link's slice of a universal
-/// one) and the link run again: Element X's two Rust libraries (MatrixRTC, the WYSIWYG composer) both define
-/// rust_eh_personality. Anything else lld refuses: the link run as given, for lld's own messages.
+/// links, the first definition kept (two object files, or a link without -dead_strip, stay an error). lld refuses
+/// them all. The link runs as given (its output as usual); only when it fails on duplicate symbols alone, lld runs once
+/// more without -demangle for the raw names, each such definition is made weak in a copy of its library (the link's
+/// slice of a universal one), a warning says so, and the link runs again: Element X's two Rust libraries (MatrixRTC,
+/// the WYSIWYG composer) both define rust_eh_personality. Any other failure: lld's own messages, from its one run.
 fn link_dead_strip(real: &Path, mut a: Vec<String>, arch: &str) -> Result<i32> {
     let work = super::dev_home().join(format!("cache/ld-weak/{}", std::process::id()));
-    let lld = || {
-        let mut c = Command::new(real);
-        c.arg0("ld64.lld");
-        c
-    };
     let mut copies: Vec<(String, PathBuf)> = vec![];
     let mut weakened: Vec<(String, String)> = vec![];
     let mut link = || -> Result<i32> {
         loop {
-            // raw symbol names, every error
-            let out = lld().args(a.iter().filter(|x| *x != "-demangle")).arg("--error-limit=0").stdout(std::process::Stdio::inherit()).output().with_context(|| real.display().to_string())?;
-            let err = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() {
-                eprint!("{err}");
-                return Ok(0);
+            let run = lld_run(real, &a)?;
+            // the names as the link's own messages gave them (demangled with -demangle), with their definers
+            let mut shown = duplicates(&run.held);
+            let from_libraries = |d: &[(String, Vec<String>)]| d.iter().all(|(_, defs)| defs.iter().any(|f| archive_member(f).is_some()));
+            if run.code == 0 || shown.is_empty() || run.other_errors || !from_libraries(&shown) {
+                eprint!("{}", run.held);
+                return Ok(run.code);
             }
+            // only duplicates, each with a static library's definition: lld again for their raw names, every one (the
+            // error limit off)
+            let raw = Command::new(real)
+                .arg0("ld64.lld")
+                .args(a.iter().filter(|x| *x != "-demangle"))
+                .arg("--error-limit=0")
+                .stdout(std::process::Stdio::null())
+                .output()
+                .with_context(|| real.display().to_string())?;
+            let err = String::from_utf8_lossy(&raw.stderr);
             let dups = duplicates(&err);
             let fixes: Option<Vec<(&str, &str, &str)>> = dups
                 .iter()
@@ -701,13 +763,15 @@ fn link_dead_strip(real: &Path, mut a: Vec<String>, arch: &str) -> Result<i32> {
                 .collect();
             let errors = err.lines().filter(|l| l.contains(": error: ")).count();
             let Some(fixes) = fixes.filter(|f| !f.is_empty() && f.len() == errors) else {
-                return Ok(lld().args(&a).status().with_context(|| real.display().to_string())?.code().unwrap_or(1));
+                eprint!("{}", run.held);
+                return Ok(run.code);
             };
             std::fs::create_dir_all(&work)?;
             let tc = toolchain();
             let ok = |c: &mut Command| c.current_dir(&work).status().is_ok_and(|s| s.success());
             for ((lib, member, sym), (_, defs)) in fixes.into_iter().zip(&dups) {
-                eprintln!("ld: warning: duplicate symbol '{sym}' in:{}", defs.iter().map(|d| format!("\n    {d}")).collect::<String>());
+                let name = shown.iter().position(|(_, d)| d == defs).map_or_else(|| sym.to_string(), |i| shown.remove(i).0);
+                eprintln!("ld: warning: duplicate symbol '{name}' in:{}", defs.iter().map(|d| format!("\n    {d}")).collect::<String>());
                 let copy = match copies.iter().find(|(l, c)| l == lib || c.as_os_str() == lib) {
                     Some((_, c)) => c.clone(),
                     None => {
@@ -992,6 +1056,27 @@ ld64.lld: error: duplicate symbol: _dup\n\
         assert_eq!(d[1].1, ["a.o", "./libb.a(b.o)"]);
         assert_eq!(archive_member(&d[1].1[1]), Some(("./libb.a", "b.o")));
         assert_eq!(archive_member("a.o"), None);
+    }
+
+    #[test]
+    fn lld_stderr_sorted() {
+        let mut s = Sorter::default();
+        let lines = [
+            "ld64.lld: warning: foo(int) is weird\n",
+            "ld64.lld: error: duplicate symbol: dup()\n",
+            ">>> defined in a.o\n",
+            ">>> defined in ./libb.a(b.o)\n",
+            "\n",
+            "ld64.lld: error: too many errors emitted, stopping now (use --error-limit=0 to see all errors)\n",
+        ];
+        let shown: Vec<_> = lines.iter().filter_map(|l| s.line(l)).collect();
+        assert_eq!(shown, [lines[0]]);
+        assert_eq!(s.held, lines[1..].concat());
+        assert!(!s.other_errors);
+        assert_eq!(duplicates(&s.held), [("dup()".to_string(), vec!["a.o".to_string(), "./libb.a(b.o)".to_string()])]);
+        // another error after a duplicate: printed, and the link not one to retry
+        assert_eq!(s.line("ld64.lld: error: undefined symbol: _x\n"), Some("ld64.lld: error: undefined symbol: _x\n"));
+        assert!(s.other_errors);
     }
 
     const SIGNATURE: [u8; 16] = [0xFA, 0xDE, 0x0C, 0xC0, 0, 0, 0, 16, 0, 0, 0, 0, 0xAB, 0xAB, 0xAB, 0xAB];
