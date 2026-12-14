@@ -1,5 +1,5 @@
-//! Shell-style globs on names and relative paths, shared by the build tools (Tuist's file lists, JavaScript workspace
-//! membership)
+//! Shell-style globs on names and relative paths, shared by the build tools (Tuist's file lists, xtool's ROOT_RESOURCES,
+//! JavaScript workspace membership)
 
 /// fnmatch's pattern: * ? [seq] [!seq] (as a regex; None when it makes none)
 pub fn fnmatch(pat: &str) -> Option<regex_lite::Regex> {
