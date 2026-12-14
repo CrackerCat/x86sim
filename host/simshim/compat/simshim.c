@@ -628,11 +628,18 @@ __attribute__((constructor)) static void shim_ev_init(void)
 #define SHIM_AIR_OS "ios"
 #define SHIM_AIR_MIN "13.0.0"
 #endif
+// visionOS device builds record their own target (0x8b), past the range of the other device platforms
+#if TARGET_OS_VISION
+#define SHIM_AIR_XROS_DEVICE(os) ((os) == 0x8b)
+#else
+#define SHIM_AIR_XROS_DEVICE(os) false
+#endif
 static id (*shim_mtllib_init_orig)(id, SEL, void*, id);
 static int shim_mtllib_log;
-// The metallib header's target OS byte (offset 11): 0 = not recorded, 0x81-0x86 = macOS, iOS, tvOS, watchOS,
-// bridgeOS, Mac Catalyst; 0x87-0x89 = the iOS, tvOS and watchOS simulators. Returns false when the library needs no
-// override (a simulator target, or a header this does not know).
+// The metallib header's target OS byte (offset 11): 0 = not recorded, else 0x80 | the LC_BUILD_VERSION platform:
+// 0x81-0x86 = macOS, iOS, tvOS, watchOS, bridgeOS, Mac Catalyst; 0x87-0x89 = the iOS, tvOS and watchOS simulators;
+// 0x8b / 0x8c = visionOS and its simulator (taken as a device target only in visionOS's build). Returns false when the
+// library needs no override (a simulator target, or a header this does not know).
 static bool shim_mtllib_triple(id lib, char* out, size_t n, unsigned* target)
 {
 	*target = 0xff;
@@ -655,7 +662,7 @@ static bool shim_mtllib_triple(id lib, char* out, size_t n, unsigned* target)
 	if (h && len >= 16 && memcmp(h, "MTLB", 4) == 0) {
 		unsigned os = h[11], major = h[12] | h[13] << 8, minor = h[14] | h[15] << 8;
 		*target = os;
-		if (os == 0 || (os >= 0x81 && os <= 0x86)) {
+		if (os == 0 || (os >= 0x81 && os <= 0x86) || SHIM_AIR_XROS_DEVICE(os)) {
 			if (os == 0 || major == 0)
 				snprintf(out, n, "air64-apple-" SHIM_AIR_OS SHIM_AIR_MIN "-simulator");
 			else
