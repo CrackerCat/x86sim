@@ -299,6 +299,32 @@ fn cgroup_covers(listed: &[String], seen: &[String]) -> bool {
     seen.iter().all(|p| listed.contains(p.as_str()) || !Path::new(&format!("/proc/{p}")).exists())
 }
 
+/// Darling's .init.pid names the server, not the container's pid 1. Verify
+/// the server, its prefix and its direct child in a nested pid namespace.
+/// While the scope is still being joined, use the regular discovery scan.
+fn scoped_init(prefix: &str) -> Option<(String, String)> {
+    use crate::boot::proc::{pidfile, Proc as HostProc};
+    let server = HostProc(pidfile(&Path::new(prefix).join(".init.pid"))?);
+    if server.comm() != "darlingserver" || realpath(server.argv().get(1)?) != prefix {
+        return None;
+    }
+    let cg = phone_cgroup(&std::fs::read_to_string(format!("/proc/{}/cgroup", server.0)).ok()?)?;
+    for p in cgroup_pids(&cg)? {
+        let Ok(pid) = p.parse() else { continue };
+        let child = HostProc(pid);
+        if child.ppid() != server.0 || !child.status("NSpid").is_some_and(|s| is_guest_init(&s)) {
+            continue;
+        }
+        let ns = std::fs::read_link(format!("/proc/{p}/ns/pid")).ok()?;
+        return Some((server.0.to_string(), ns.to_string_lossy().into_owned()));
+    }
+    None
+}
+
+fn is_guest_init(nspid: &str) -> bool {
+    nspid.split_whitespace().skip(1).last() == Some("1")
+}
+
 /// The phone: /proc, the container's marks, openurl's answers, SIGKILL
 pub struct Live {
     cfg: Config,
@@ -313,6 +339,8 @@ pub struct Live {
     /// the container's darlingserver (container_ns_scan), whose cgroup that is
     server: Option<String>,
     full_t: f64,
+    /// the container was not found past the first NS_KEEP s (logged once)
+    ns_missing: bool,
 }
 
 impl Live {
@@ -320,7 +348,7 @@ impl Live {
         let up: f64 = std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
         // SAFETY: sysconf has no preconditions
         let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-        Live { cfg, boot: now() - up, clk, start, ns: None, ns_t: 0.0, cg: None, server: None, full_t: 0.0 }
+        Live { cfg, boot: now() - up, clk, start, ns: None, ns_t: 0.0, cg: None, server: None, full_t: 0.0, ns_missing: false }
     }
 
     /// The pid namespace of this prefix's container (most of its darlingserver's children are in it: several phones'
@@ -346,13 +374,17 @@ impl Live {
 
     fn container_ns_scan(&mut self) -> Option<String> {
         let prefix = realpath(&self.cfg.prefix);
+        if let Some((server, ns)) = scoped_init(&prefix) {
+            self.server = Some(server);
+            return Some(ns);
+        }
         let mut servers: Vec<String> = Vec::new();
         let mut kids: HashMap<String, Vec<String>> = HashMap::new();
         for p in proc_pids() {
             let Ok(st) = std::fs::read_to_string(format!("/proc/{p}/stat")) else { continue };
             let Some(ppid) = stat_fields(&st).and_then(|f| f.get(1).map(|s| s.to_string())) else { continue };
             kids.entry(ppid).or_default().push(p.clone());
-            if std::fs::read_to_string(format!("/proc/{p}/comm")).is_ok_and(|c| c.trim() == "darlingserver") {
+            if st.starts_with(&format!("{p} (darlingserver) ")) {
                 let cmd = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
                 if cmd.split(|&b| b == 0).nth(1).is_some_and(|a| realpath(&String::from_utf8_lossy(a)) == prefix) {
                     servers.push(p);
@@ -410,17 +442,27 @@ impl World for Live {
 
     fn procs(&mut self) -> Procs {
         let mut out: IndexMap<i64, Proc> = IndexMap::new();
-        let want = self.container_ns();
+        // The service starts before the container. An unknown namespace is
+        // never permission to account for every other phone's processes.
+        let Some(want) = self.container_ns() else {
+            self.cg = None;
+            if !self.ns_missing && now() - self.start > NS_KEEP {
+                self.ns_missing = true;
+                info!("no container of {} found (its darlingserver and pid namespace): nothing is reclaimed until there is", self.cfg.prefix);
+            }
+            return vec![];
+        };
+        if std::mem::take(&mut self.ns_missing) {
+            info!("the container is found again");
+        }
         let (pids, full) = self.sweep_pids(now());
         let mut seen: Vec<String> = Vec::new();
         for p in pids {
-            if let Some(w) = &want {
-                if !std::fs::read_link(format!("/proc/{p}/ns/pid")).is_ok_and(|ns| ns.to_string_lossy() == w.as_str()) {
-                    continue;
-                }
-                if full {
-                    seen.push(p.clone());
-                }
+            if !std::fs::read_link(format!("/proc/{p}/ns/pid")).is_ok_and(|ns| ns.to_string_lossy() == want.as_str()) {
+                continue;
+            }
+            if full {
+                seen.push(p.clone());
             }
             let Ok(status) = std::fs::read_to_string(format!("/proc/{p}/status")) else { continue };
             let ns: Vec<&str> = status.lines().find_map(|l| l.strip_prefix("NSpid:")).map(|l| l.split_whitespace().collect()).unwrap_or_default();
@@ -440,11 +482,7 @@ impl World for Live {
             out.insert(dpid, Proc { lpid, exe, start: self.boot + t0 as f64 / self.clk, cpu: (ut + stt) as f64 / self.clk });
         }
         if full {
-            if want.is_some() {
-                self.check_cgroup(&seen);
-            } else {
-                self.cg = None;
-            }
+            self.check_cgroup(&seen);
         }
         out.into_iter().collect()
     }
@@ -1003,6 +1041,24 @@ pub fn front_json() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_must_be_known_before_looking_at_guests() {
+        assert!(is_guest_init("2423\t1"));
+        assert!(is_guest_init("2423  2 1\n"));
+        assert!(!is_guest_init("1"));
+        assert!(!is_guest_init("2423 1 2"));
+        assert!(!is_guest_init(""));
+        let prefix = std::env::temp_dir().join(format!("no-container-{}", std::process::id()));
+        let mut live = Live::new(Config { prefix: prefix.to_string_lossy().into_owned(), ..Default::default() }, now());
+        assert!(live.procs().is_empty());
+        assert!(live.ns.is_none() && live.cg.is_none());
+        assert_eq!(live.full_t, 0.0);
+        // still none past the first minute: said once in the log
+        assert!(!live.ns_missing);
+        live.start -= NS_KEEP + 1.0;
+        assert!(live.procs().is_empty() && live.ns_missing);
+    }
 
     #[test]
     fn front_answer_parsed() {
