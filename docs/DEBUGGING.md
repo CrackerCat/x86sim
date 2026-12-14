@@ -39,9 +39,11 @@ the same beforehand, `x86sim dev status` shows it):
   copies of `lldb`, `lldb-dap` and liblldb (lldb finds its resource dir from liblldb's real path): a reflink on btrfs /
   XFS (no space), else about 230 MB;
 - libraries swift.org's Ubuntu 24.04 build links that the system lacks (`ldd`): `libxml2.so.2` and the ICU 74 it
-  links, gone from Ubuntu 26.04, come from Ubuntu 24.04's packages (pinned by sha256, tools/dev/pins.toml
-  `[lldb_libs]`) into `~/.local/share/x86sim-dev/swift-lldb/lib`. Any other library lldb does not find is named in
-  the error.
+  links, which a system with libxml2 2.14 or newer no longer has. Ubuntu 26.04 gets swift.org's 26.04 build, so this
+  is for a 24.04 build installed there by an older x86Sim (`x86sim dev setup swift` replaces it) and for other
+  distributions that take the 24.04 build. They come from Ubuntu 24.04's packages (pinned by sha256,
+  tools/dev/pins.toml `[lldb_libs]`) into `~/.local/share/x86sim-dev/swift-lldb/lib`. Any other library lldb does not
+  find is named in the error.
 
 `x86sim debug` then points lldb at the phone's simulator SDK (`target.sdk-path`) and loads the app's dSYM (next to the
 `.app`, or `--symbols`): Swift's type info comes from the dSYM's `__swift_ast` and the binary's reflection metadata
