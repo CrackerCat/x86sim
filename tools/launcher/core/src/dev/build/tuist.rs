@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value as J};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use crate::dev::glob::fnmatch;
 
 const USAGE: &str = "usage: x86sim tool tuist generate [--path DIR] [--no-open]    the Xcode project and workspace
        x86sim tool tuist install                               nothing to do (Swift Build resolves Swift packages)
@@ -240,30 +241,6 @@ fn merged(a: J, b: J) -> J {
 
 fn magic(s: &str) -> bool {
     s.contains(['*', '?', '['])
-}
-
-/// fnmatch's pattern: * ? [seq] [!seq] (as a regex; None when it makes none)
-fn fnmatch(pat: &str) -> Option<regex_lite::Regex> {
-    let (mut re, mut rest) = (String::from("^"), pat);
-    while let Some(c) = rest.chars().next() {
-        rest = &rest[c.len_utf8()..];
-        match c {
-            '*' => re += ".*",
-            '?' => re += ".",
-            // a class runs to the first "]" after its first member ([!...]: not those)
-            '[' => match rest.get(1 + rest.starts_with('!') as usize..).and_then(|r| r.find(']')).map(|e| e + 1 + rest.starts_with('!') as usize) {
-                Some(e) => {
-                    let (neg, set) = rest[..e].strip_prefix('!').map_or((false, &rest[..e]), |s| (true, s));
-                    let set = set.replace('\\', "\\\\").replace('[', "\\[").replace('^', "\\^");
-                    re += &format!("[{}{set}]", if neg { "^" } else { "" });
-                    rest = &rest[e + 1..];
-                }
-                None => re += "\\[",
-            },
-            c => re += &regex_lite::escape(&c.to_string()),
-        }
-    }
-    regex_lite::Regex::new(&(re + "$")).ok()
 }
 
 fn lexists(p: &str) -> bool {

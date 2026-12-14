@@ -125,37 +125,6 @@ pub(crate) fn sorted(v: plist::Value) -> plist::Value {
     }
 }
 
-/// A shell glob (*, ?, [...]) as a regex
-fn glob(pat: &str) -> Option<regex_lite::Regex> {
-    let mut re = String::from("^");
-    let mut it = pat.chars().peekable();
-    while let Some(c) = it.next() {
-        match c {
-            '*' => re.push_str(".*"),
-            '?' => re.push('.'),
-            '[' => {
-                re.push('[');
-                if it.peek() == Some(&'!') {
-                    it.next();
-                    re.push('^');
-                }
-                for c in it.by_ref() {
-                    if c == '\\' {
-                        re.push_str("\\\\");
-                        continue;
-                    }
-                    re.push(c);
-                    if c == ']' {
-                        break;
-                    }
-                }
-            }
-            c => re.push_str(&regex_lite::escape(&c.to_string())),
-        }
-    }
-    regex_lite::Regex::new(&(re + "$")).ok()
-}
-
 /// Step 2: moves what UIKit and App Store processing look for at a target's root out of its resource bundle:
 /// *.storyboardc, *.nib, the bundle's own PrivacyInfo.xcprivacy, the extension's JavaScript preprocessing file, and
 /// top-level entries matching ROOT_RESOURCES (space-separated globs, e.g. "*.lproj *.wav")
@@ -165,7 +134,7 @@ pub fn place(target: &Path, root_resources: &str) -> Result<()> {
         .ok()
         .and_then(|d| d.get("NSExtension")?.as_dictionary()?.get("NSExtensionAttributes")?.as_dictionary()?.get("NSExtensionJavaScriptPreprocessingFile")?.as_string().map(|s| format!("{s}.js")))
         .filter(|s| s != ".js");
-    let pats: Vec<_> = root_resources.split_whitespace().filter(|p| !p.contains('/')).filter_map(glob).collect();
+    let pats: Vec<_> = root_resources.split_whitespace().filter(|p| !p.contains('/')).filter_map(crate::dev::glob::fnmatch).collect();
     let mut moves = vec![];
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
@@ -488,6 +457,6 @@ mod tests {
         let e = check_placeholders(&tmp.join("A.app")).unwrap_err().to_string();
         assert!(e.contains("Info.plist:K[1]") && e.contains("Info.plist:CFBundleIdentifier"), "{e}");
         std::fs::remove_dir_all(&tmp).unwrap();
-        assert!(glob("[!a]b?.wav").unwrap().is_match("xbc.wav"));
+        assert!(crate::dev::glob::fnmatch("[!a]b?.wav").unwrap().is_match("xbc.wav"));
     }
 }
