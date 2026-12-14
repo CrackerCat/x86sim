@@ -188,6 +188,44 @@ pub fn own_prefix(id: &str) -> PathBuf {
     scratch().join(format!("a64prefix{sep}{sfx}"))
 }
 
+/// Boot leaves var/mobile read-only (#264). Removing its Library and Media entries needs write access to
+/// that directory. Only the stopped phone's own prefix (or the one just moved aside) comes here.
+fn remove_prefix_tree(prefix: &Path) -> std::io::Result<()> {
+    use std::fs::{File, OpenOptions, Permissions};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    // Pin each directory. A prefix, var or mobile link must never grant access to its target.
+    fn child(parent: &File, name: &std::ffi::CStr) -> Option<File> {
+        // SAFETY: parent is open, name is terminated and we do not pass O_CREAT.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: a successful openat returns a new owned descriptor.
+        Some(unsafe { File::from_raw_fd(fd) })
+    }
+    let writable = || -> Option<(File, Permissions)> {
+        let root = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(prefix).ok()?;
+        let mobile = child(&child(&root, c"var")?, c"mobile")?;
+        let m = mobile.metadata().ok()?;
+        // SAFETY: getuid has no preconditions.
+        if m.uid() != unsafe { libc::getuid() } || m.mode() & 0o200 != 0 {
+            return None;
+        }
+        mobile.set_permissions(Permissions::from_mode((m.mode() & 0o7777) | 0o200)).ok()?;
+        Some((mobile, m.permissions()))
+    };
+    let changed = writable();
+    let result = std::fs::remove_dir_all(prefix);
+    if result.is_err() {
+        if let Some((dir, mode)) = changed {
+            let _ = dir.set_permissions(mode);
+        }
+    }
+    result
+}
+
 /// Has the Darling prefix of the phone in folder `id` set up anew at its next boot: its own prefix (never the default
 /// phone's, nor one a container runs in) is moved aside and removed; Darling makes a missing prefix at the next start
 /// (darling.c setupPrefix) and reuses the overlay's work folder beside it. A prefix whose first setup was cut short
@@ -205,7 +243,7 @@ pub fn reset_prefix(id: &str) -> Result<Option<PathBuf>> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let aside = p.with_file_name(format!(".{name}.stale-{}-{nanos}", std::process::id()));
     std::fs::rename(&p, &aside).with_context(|| format!("moving {} aside", p.display()))?;
-    Ok(std::fs::remove_dir_all(&aside).err().map(|_| aside))
+    Ok(remove_prefix_tree(&aside).err().map(|_| aside))
 }
 
 /// Something of the phone in folder `dir` runs: a boot of it, its launchd_sim, or its own prefix's darlingserver
@@ -1460,7 +1498,8 @@ pub fn delete_plan(inst: &Instance) -> Vec<PathBuf> {
         return v;
     }
     if inst.prefix == own_prefix(&inst.id) && inst.prefix.exists() {
-        v.push(inst.prefix.clone());
+        // Keep the device discoverable for a retry if removing its prefix fails.
+        v.insert(0, inst.prefix.clone());
     }
     let own_state = repo_root().join("var").join(format!("run-a64{sfx}"));
     if inst.state_dir == own_state && inst.state_dir.exists() {
@@ -1500,7 +1539,13 @@ pub fn delete(inst: &Instance, st: Option<&Status>) -> Result<()> {
     }
     // (a folder that is gone already: a phone that ran on after its folder went, `orphan`)
     for p in plan.iter().filter(|p| p.symlink_metadata().is_ok()) {
-        let r = if p.symlink_metadata().is_ok_and(|m| m.is_dir()) { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        let r = if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            std::fs::remove_file(p)
+        } else if p == &inst.prefix && *p == own_prefix(&inst.id) {
+            remove_prefix_tree(p)
+        } else {
+            std::fs::remove_dir_all(p)
+        };
         r.with_context(|| format!("removing {}", p.display()))?;
     }
     // its watch / iPhone pairs go with it (as Xcode drops a deleted simulator's pairs)
@@ -1545,6 +1590,64 @@ mod orphan_tests {
         assert_eq!(orphan(&id, false), None);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(orphan(&id, false), None);
+    }
+
+    #[test]
+    fn prefix_reset_removes_the_read_only_mobile_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let id = format!("device-a64-test-readonly-{}", std::process::id());
+        let prefix = own_prefix(&id);
+        std::fs::create_dir_all(prefix.parent().unwrap()).unwrap();
+        std::fs::create_dir(&prefix).unwrap();
+        let mobile = prefix.join("var/mobile");
+        std::fs::create_dir_all(mobile.join("Library")).unwrap();
+        symlink("/nonexistent", mobile.join("Media")).unwrap();
+        std::fs::set_permissions(&mobile, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(reset_prefix(&id).unwrap(), None);
+        assert!(!prefix.exists());
+    }
+
+    #[test]
+    fn prefix_cleanup_does_not_change_link_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("x86sim-prefix-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let real = root.join("real");
+        let mobile = real.join("var/mobile");
+        std::fs::create_dir_all(&mobile).unwrap();
+        std::fs::write(mobile.join("keep"), b"test").unwrap();
+        std::fs::set_permissions(&mobile, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let prefix = root.join("prefix");
+        for part in ["", "var", "var/mobile"] {
+            let link = if part.is_empty() { prefix.clone() } else { prefix.join(part) };
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(real.join(part), link).unwrap();
+            remove_prefix_tree(&prefix).unwrap();
+            assert!(!prefix.exists());
+            assert_eq!(std::fs::metadata(&mobile).unwrap().permissions().mode() & 0o777, 0o555);
+            assert_eq!(std::fs::read(mobile.join("keep")).unwrap(), b"test");
+        }
+        std::fs::set_permissions(mobile, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prefix_cleanup_restores_mobile_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = std::env::temp_dir().join(format!("x86sim-prefix-mode-{}", std::process::id()));
+        std::fs::create_dir(&prefix).unwrap();
+        let mobile = prefix.join("var/mobile");
+        let library = mobile.join("Library");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("entry"), b"test").unwrap();
+        std::fs::set_permissions(&library, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&mobile, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(library.join("probe")).is_err() {
+            assert!(remove_prefix_tree(&prefix).is_err());
+            assert_eq!(std::fs::metadata(&mobile).unwrap().permissions().mode() & 0o777, 0o555);
+        }
+        std::fs::set_permissions(library, std::fs::Permissions::from_mode(0o755)).unwrap();
+        remove_prefix_tree(&prefix).unwrap();
     }
 
     #[test]
